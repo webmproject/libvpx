@@ -950,6 +950,8 @@ static void mode_estimation(VP9_COMP *cpi, MACROBLOCK *x, MACROBLOCKD *xd,
       1, (best_intra_cost << TPL_DEP_COST_SCALE_LOG2) / (mi_height * mi_width));
   if (best_rf_idx >= 0) {
     tpl_stats->ref_frame_index = gf_picture[frame_idx].ref_frame[best_rf_idx];
+  } else {
+    tpl_stats->ref_frame_index = -1;
   }
   tpl_stats->mv.as_int = best_mv.as_int;
   *ref_frame_idx = best_rf_idx;
@@ -1396,6 +1398,11 @@ static void mc_flow_dispenser(VP9_COMP *cpi, GF_PICTURE *gf_picture,
   const int mi_height = num_8x8_blocks_high_lookup[bsize];
   const int mi_width = num_8x8_blocks_wide_lookup[bsize];
 
+  if (this_frame == NULL || this_frame->y_crop_width < cm->width ||
+      this_frame->y_crop_height < cm->height) {
+    return;
+  }
+
   tpl_frame_stats_before_propagation->frame_width = cm->width;
   tpl_frame_stats_before_propagation->frame_height = cm->height;
   // Setup scaling factor
@@ -1418,10 +1425,19 @@ static void mc_flow_dispenser(VP9_COMP *cpi, GF_PICTURE *gf_picture,
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 
   // Prepare reference frame pointers. If any reference frame slot is
-  // unavailable, the pointer will be set to Null.
+  // unavailable, or does not match this_frame's dimensions and y_stride (e.g.
+  // across a coded frame-size change, since mode_estimation() indexes both
+  // buffers with xd->cur_buf->y_stride without scaling), leave it NULL.
   for (idx = 0; idx < MAX_INTER_REF_FRAMES; ++idx) {
     int rf_idx = gf_picture[frame_idx].ref_frame[idx];
-    if (rf_idx != -REFS_PER_FRAME) ref_frame[idx] = gf_picture[rf_idx].frame;
+    if (rf_idx != -REFS_PER_FRAME) {
+      YV12_BUFFER_CONFIG *const ref = gf_picture[rf_idx].frame;
+      if (ref != NULL && ref->y_crop_width == this_frame->y_crop_width &&
+          ref->y_crop_height == this_frame->y_crop_height &&
+          ref->y_stride == this_frame->y_stride) {
+        ref_frame[idx] = ref;
+      }
+    }
   }
 
   xd->mi = cm->mi_grid_visible;
@@ -1449,7 +1465,7 @@ static void mc_flow_dispenser(VP9_COMP *cpi, GF_PICTURE *gf_picture,
     }
     for (rf_idx = 0; rf_idx < MAX_INTER_REF_FRAMES; ++rf_idx) {
       int ref_frame_idx = gf_picture[frame_idx].ref_frame[rf_idx];
-      if (ref_frame_idx != -1) {
+      if (ref_frame_idx != -1 && ref_frame[rf_idx] != NULL) {
         MotionField *motion_field = vp9_motion_field_info_get_motion_field(
             &cpi->motion_field_info, frame_idx, rf_idx, bsize);
         predict_mv_mode_arr(cpi, x, gf_picture, motion_field, frame_idx,
@@ -1622,6 +1638,10 @@ void vp9_init_tpl_buffer(VP9_COMP *cpi) {
 
   // TODO(jingning): Reduce the actual memory use for tpl model build up.
   for (frame = 0; frame < MAX_ARF_GOP_SIZE; ++frame) {
+    // The stats are computed for the current frame size.
+    cpi->tpl_stats[frame].mi_rows = cm->mi_rows;
+    cpi->tpl_stats[frame].mi_cols = cm->mi_cols;
+    cpi->tpl_stats[frame].is_valid = 0;
     if (cpi->tpl_stats[frame].width >= mi_cols &&
         cpi->tpl_stats[frame].height >= mi_rows &&
         cpi->tpl_stats[frame].tpl_stats_ptr)
@@ -1645,12 +1665,9 @@ void vp9_init_tpl_buffer(VP9_COMP *cpi) {
     CHECK_MEM_ERROR(&cm->error, cpi->tpl_stats[frame].tpl_stats_ptr,
                     vpx_calloc(mi_rows * mi_cols,
                                sizeof(*cpi->tpl_stats[frame].tpl_stats_ptr)));
-    cpi->tpl_stats[frame].is_valid = 0;
     cpi->tpl_stats[frame].width = mi_cols;
     cpi->tpl_stats[frame].height = mi_rows;
     cpi->tpl_stats[frame].stride = mi_cols;
-    cpi->tpl_stats[frame].mi_rows = cm->mi_rows;
-    cpi->tpl_stats[frame].mi_cols = cm->mi_cols;
   }
 
   for (frame = 0; frame < REF_FRAMES; ++frame) {
