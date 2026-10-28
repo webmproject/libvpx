@@ -8,16 +8,21 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <memory>
 
 #include "./vpx_config.h"
 
 #include "gtest/gtest.h"
+#include "test/acm_random.h"
 #include "test/codec_factory.h"
 #include "test/encode_test_driver.h"
 #include "test/util.h"
+#include "test/video_source.h"
 #include "test/yuv_video_source.h"
 #if CONFIG_VP9_DECODER
 #include "vpx/vp8dx.h"
@@ -321,5 +326,136 @@ TEST_F(ExtRateCtrlTest, EncodeTestNoArf) {
   EXPECT_EQ(received_show_frame_count_, kShowFrameCount);
 #endif
 }
+
+#if !CONFIG_REALTIME_ONLY
+using libvpx_test::ACMRandom;
+
+constexpr int kNoiseFrameCount = 16;
+constexpr int kLongGopFrameCount = kNoiseFrameCount + 80;
+// MAX_ARF_GOP_SIZE in vp9/encoder/vp9_encoder.h: the frames cpi->tpl_stats
+// holds.
+constexpr int kMaxArfGopSize = 50;
+
+// Noise frames, which are coded with an ARF, followed by static frames, which
+// are coded as one long GOP without an ARF.
+class NoiseThenStaticVideoSource : public ::libvpx_test::DummyVideoSource {
+ public:
+  void Begin() override {
+    rnd_.Reset(ACMRandom::DeterministicSeed());
+    DummyVideoSource::Begin();
+  }
+
+ protected:
+  void FillFrame() override {
+    if (!img_) return;
+    if (frame_ < kNoiseFrameCount) {
+      for (size_t i = 0; i < raw_sz_; ++i) img_->img_data[i] = rnd_.Rand8();
+    } else {
+      memset(img_->img_data, 128, raw_sz_);
+    }
+  }
+
+  ACMRandom rnd_;
+};
+
+// The external rate controller's model, passed as |priv|.
+struct LongGopRcState {
+  // The GOP index of the latest frame decision.
+  int last_frame_gop_index = -1;
+  // The largest GOP index of any frame decision.
+  int max_frame_gop_index = -1;
+  // The largest GOP index of the frame decisions made by
+  // vp9_estimate_tpl_qp_gop(), which runs right before the TPL stats are sent.
+  int max_tpl_qp_gop_index = -1;
+};
+
+vpx_rc_status_t rc_long_gop_create_model(void *priv,
+                                         const vpx_rc_config_t * /*config*/,
+                                         vpx_rc_model_t *rate_ctrl_model_ptr) {
+  *rate_ctrl_model_ptr = priv;
+  return VPX_RC_OK;
+}
+
+vpx_rc_status_t rc_long_gop_send_firstpass_stats(
+    vpx_rc_model_t /*rate_ctrl_model*/,
+    const vpx_rc_firstpass_stats_t *first_pass_stats) {
+  EXPECT_EQ(first_pass_stats->num_frames, kLongGopFrameCount);
+  return VPX_RC_OK;
+}
+
+vpx_rc_status_t rc_long_gop_send_tpl_gop_stats(
+    vpx_rc_model_t rate_ctrl_model, const VpxTplGopStats *tpl_gop_stats) {
+  LongGopRcState *state = static_cast<LongGopRcState *>(rate_ctrl_model);
+  state->max_tpl_qp_gop_index =
+      std::max(state->max_tpl_qp_gop_index, state->last_frame_gop_index);
+  return rc_test_send_tpl_gop_stats(nullptr, tpl_gop_stats);
+}
+
+vpx_rc_status_t rc_long_gop_get_encodeframe_decision(
+    vpx_rc_model_t rate_ctrl_model, const int frame_gop_index,
+    vpx_rc_encodeframe_decision_t *frame_decision) {
+  LongGopRcState *state = static_cast<LongGopRcState *>(rate_ctrl_model);
+  state->last_frame_gop_index = frame_gop_index;
+  state->max_frame_gop_index =
+      std::max(state->max_frame_gop_index, frame_gop_index);
+  frame_decision->q_index = kLeafQp;
+  frame_decision->rdmult = kLeafQp * kLeafQp / 2;
+  frame_decision->delta_q_uv = 0;
+  return VPX_RC_OK;
+}
+
+vpx_rc_status_t rc_long_gop_delete_model(vpx_rc_model_t /*rate_ctrl_model*/) {
+  return VPX_RC_OK;
+}
+
+class ExtRateCtrlLongGopTest : public ::libvpx_test::EncoderTest,
+                               public ::testing::Test {
+ protected:
+  ExtRateCtrlLongGopTest() : EncoderTest(&::libvpx_test::kVP9) {}
+
+  ~ExtRateCtrlLongGopTest() override = default;
+
+  void SetUp() override {
+    InitializeConfig();
+    SetMode(::libvpx_test::kTwoPassGood);
+  }
+
+  void PreEncodeFrameHook(::libvpx_test::VideoSource *video,
+                          ::libvpx_test::Encoder *encoder) override {
+    if (video->frame() == 0) {
+      // Speed 5 keeps the TPL model on in good quality mode.
+      encoder->Control(VP8E_SET_CPUUSED, 5);
+      vpx_rc_funcs_t rc_funcs = {};
+      rc_funcs.rc_type = VPX_RC_QP;
+      rc_funcs.create_model = rc_long_gop_create_model;
+      rc_funcs.send_firstpass_stats = rc_long_gop_send_firstpass_stats;
+      rc_funcs.send_tpl_gop_stats = rc_long_gop_send_tpl_gop_stats;
+      rc_funcs.get_encodeframe_decision = rc_long_gop_get_encodeframe_decision;
+      rc_funcs.delete_model = rc_long_gop_delete_model;
+      rc_funcs.priv = &state_;
+      encoder->Control(VP9E_SET_EXTERNAL_RATE_CONTROL, &rc_funcs);
+    }
+  }
+
+  LongGopRcState state_;
+};
+
+// The static frames form a GOP longer than MAX_ARF_GOP_SIZE.
+// vp9_estimate_tpl_qp_gop() must limit its frame loop to the TPL stats it has.
+TEST_F(ExtRateCtrlLongGopTest, EstimateTplQpGopLongerThanMaxArfGopSize) {
+  cfg_.rc_target_bitrate = 200;
+  cfg_.g_lag_in_frames = 25;
+  cfg_.kf_max_dist = 9999;
+
+  NoiseThenStaticVideoSource video;
+  video.set_limit(kLongGopFrameCount);
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  // The static frames were coded as one GOP longer than MAX_ARF_GOP_SIZE.
+  EXPECT_GE(state_.max_frame_gop_index, kMaxArfGopSize);
+  // vp9_estimate_tpl_qp_gop() ran on that GOP and stopped at the last frame
+  // cpi->tpl_stats holds.
+  EXPECT_EQ(state_.max_tpl_qp_gop_index, kMaxArfGopSize - 1);
+}
+#endif  // !CONFIG_REALTIME_ONLY
 
 }  // namespace
