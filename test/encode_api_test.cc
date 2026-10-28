@@ -5771,6 +5771,177 @@ TEST(EncodeAPI, Vp9ReusedPartitionMvCostRange) {
     ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
   }
 }
+
+// Sets an ROI map at one frame size and keeps encoding after
+// vpx_codec_enc_config_set() changes the frame size. The ROI map is only as
+// large as the frame it was set for, so ROI is disabled for frames of another
+// size, and a new map may be set for the new size. The output is decoded to
+// check that it stays consistent across the size changes.
+void EncodeWithRoiMapAcrossResize(int init_w, int init_h, int roi_w, int roi_h,
+                                  int new_w, int new_h, int aq_mode = 0,
+                                  bool skip_background = false) {
+  vpx_codec_iface_t *const iface = vpx_codec_vp9_cx();
+  vpx_codec_enc_cfg_t cfg;
+  ASSERT_EQ(vpx_codec_enc_config_default(iface, &cfg, 0), VPX_CODEC_OK);
+  cfg.g_w = init_w;
+  cfg.g_h = init_h;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_pass = VPX_RC_ONE_PASS;
+  cfg.rc_end_usage = VPX_CBR;
+  cfg.rc_target_bitrate = 500;
+
+  vpx_codec_ctx_t enc;
+  ASSERT_EQ(vpx_codec_enc_init(&enc, iface, &cfg, 0), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_CPUUSED, 7), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_AQ_MODE, aq_mode), VPX_CODEC_OK);
+#if CONFIG_VP9_DECODER
+  vpx_codec_ctx_t dec;
+  ASSERT_EQ(vpx_codec_dec_init(&dec, vpx_codec_vp9_dx(), nullptr, 0),
+            VPX_CODEC_OK);
+#endif
+
+  libvpx_test::ACMRandom rng;
+  int pts = 0;
+  auto encode_frames = [&](int w, int h, int count) {
+    std::unique_ptr<vpx_image_t, decltype(&vpx_img_free)> img(
+        vpx_img_alloc(nullptr, VPX_IMG_FMT_I420, w, h, 1), &vpx_img_free);
+    ASSERT_NE(img, nullptr);
+    // Random texture, so that the ROI segments are coded differently.
+    for (int plane = 0; plane < 3; ++plane) {
+      const int shift = plane > 0;
+      for (int y = 0; y < (h + shift) >> shift; ++y) {
+        for (int x = 0; x < (w + shift) >> shift; ++x) {
+          img->planes[plane][y * img->stride[plane] + x] = rng.Rand8();
+        }
+      }
+    }
+    for (int i = 0; i < count; ++i) {
+      ASSERT_EQ(vpx_codec_encode(&enc, img.get(), pts++, 1, 0, VPX_DL_REALTIME),
+                VPX_CODEC_OK);
+      vpx_codec_iter_t iter = nullptr;
+      const vpx_codec_cx_pkt_t *pkt;
+      while ((pkt = vpx_codec_get_cx_data(&enc, &iter)) != nullptr) {
+        if (pkt->kind != VPX_CODEC_CX_FRAME_PKT) continue;
+#if CONFIG_VP9_DECODER
+        ASSERT_EQ(
+            vpx_codec_decode(
+                &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                static_cast<unsigned int>(pkt->data.frame.sz), nullptr, 0),
+            VPX_CODEC_OK);
+        vpx_codec_iter_t dec_iter = nullptr;
+        const vpx_image_t *const dec_img = vpx_codec_get_frame(&dec, &dec_iter);
+        ASSERT_NE(dec_img, nullptr);
+        vp9_ref_frame_t enc_ref = {};
+        enc_ref.idx = 0;
+        ASSERT_EQ(vpx_codec_control(&enc, VP9_GET_REFERENCE, &enc_ref),
+                  VPX_CODEC_OK);
+        ASSERT_EQ(enc_ref.img.d_w, dec_img->d_w);
+        ASSERT_EQ(enc_ref.img.d_h, dec_img->d_h);
+        for (int plane = 0; plane < 3; ++plane) {
+          const int shift = plane > 0;
+          const unsigned int plane_w = (dec_img->d_w + shift) >> shift;
+          const unsigned int plane_h = (dec_img->d_h + shift) >> shift;
+          for (unsigned int y = 0; y < plane_h; ++y) {
+            ASSERT_EQ(
+                memcmp(
+                    enc_ref.img.planes[plane] + y * enc_ref.img.stride[plane],
+                    dec_img->planes[plane] + y * dec_img->stride[plane],
+                    plane_w),
+                0);
+          }
+        }
+#endif
+      }
+    }
+  };
+  auto set_size = [&](int w, int h) {
+    cfg.g_w = w;
+    cfg.g_h = h;
+    ASSERT_EQ(vpx_codec_enc_config_set(&enc, &cfg), VPX_CODEC_OK);
+  };
+  auto set_roi_map = [&](int w, int h) {
+    // The ROI map is in 8x8 block units.
+    const unsigned int rows = (h + 7) >> 3;
+    const unsigned int cols = (w + 7) >> 3;
+    std::vector<uint8_t> roi_map(rows * cols);
+    for (size_t i = 0; i < roi_map.size(); ++i) {
+      roi_map[i] =
+          static_cast<uint8_t>((skip_background && i % 4 == 3) ? 3 : i & 1);
+    }
+    vpx_roi_map_t roi = {};
+    roi.rows = rows;
+    roi.cols = cols;
+    roi.roi_map = roi_map.data();
+    roi.delta_q[1] = -10;
+    // Segment 3 is the background that is skipped (BACKGROUND_SEG_SKIP_ID).
+    if (skip_background) roi.skip[3] = 1;
+    for (int i = 0; i < 8; ++i) roi.ref_frame[i] = -1;
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_ROI_MAP, &roi), VPX_CODEC_OK);
+  };
+
+  ASSERT_NO_FATAL_FAILURE(encode_frames(init_w, init_h, 2));
+  if (roi_w != init_w || roi_h != init_h) {
+    ASSERT_NO_FATAL_FAILURE(set_size(roi_w, roi_h));
+    ASSERT_NO_FATAL_FAILURE(encode_frames(roi_w, roi_h, 2));
+  }
+  ASSERT_NO_FATAL_FAILURE(set_roi_map(roi_w, roi_h));
+  // Past the first 20 frames after the key frame
+  // (FRAMES_NO_SKIPPING_AFTER_KEY), when the skip segment is applied.
+  ASSERT_NO_FATAL_FAILURE(encode_frames(roi_w, roi_h, 22));
+
+  ASSERT_NO_FATAL_FAILURE(set_size(new_w, new_h));
+  ASSERT_NO_FATAL_FAILURE(encode_frames(new_w, new_h, 3));
+  // A map for the new size applies to it.
+  ASSERT_NO_FATAL_FAILURE(set_roi_map(new_w, new_h));
+  ASSERT_NO_FATAL_FAILURE(encode_frames(new_w, new_h, 3));
+  // Back to the first map's size: the second map does not describe it.
+  ASSERT_NO_FATAL_FAILURE(set_size(roi_w, roi_h));
+  ASSERT_NO_FATAL_FAILURE(encode_frames(roi_w, roi_h, 3));
+
+#if CONFIG_VP9_DECODER
+  ASSERT_EQ(vpx_codec_destroy(&dec), VPX_CODEC_OK);
+#endif
+  ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
+}
+
+// The new frame size is larger than the initial one.
+TEST(EncodeAPI, Vp9RoiMapGrowFrameSize) {
+  EncodeWithRoiMapAcrossResize(64, 64, 64, 64, 640, 480);
+}
+
+// The new frame size is within the initial one, so the encoder's frame
+// buffers are not reallocated.
+TEST(EncodeAPI, Vp9RoiMapGrowFrameSizeWithinInitialSize) {
+  EncodeWithRoiMapAcrossResize(640, 480, 64, 64, 640, 480);
+}
+
+// A smaller frame size.
+TEST(EncodeAPI, Vp9RoiMapShrinkFrameSize) {
+  EncodeWithRoiMapAcrossResize(640, 480, 640, 480, 64, 64);
+}
+
+// With cyclic refresh, which ROI replaces, and a size change that does not
+// force a key frame.
+TEST(EncodeAPI, Vp9RoiMapCyclicRefreshResize) {
+  EncodeWithRoiMapAcrossResize(640, 480, 640, 480, 320, 240,
+                               /*aq_mode=*/3);
+}
+
+// With cyclic refresh and an ROI map that skips the background segment, which
+// turns cyclic refresh off.
+TEST(EncodeAPI, Vp9RoiMapCyclicRefreshSkipResize) {
+  EncodeWithRoiMapAcrossResize(640, 480, 640, 480, 320, 240,
+                               /*aq_mode=*/3, /*skip_background=*/true);
+}
+
+#if !CONFIG_REALTIME_ONLY
+// With variance AQ (aq_mode = 1), ensuring ROI is disabled on resize instead of
+// overriding AQ segment IDs in set_segment_index().
+TEST(EncodeAPI, Vp9RoiMapVarianceAqResize) {
+  EncodeWithRoiMapAcrossResize(640, 480, 640, 480, 320, 240,
+                               /*aq_mode=*/1);
+}
+#endif  // !CONFIG_REALTIME_ONLY
 #endif  // CONFIG_VP9_ENCODER
 
 #if VPX_TEST_CAN_EXHAUST_ADDRESS_SPACE

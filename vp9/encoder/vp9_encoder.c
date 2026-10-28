@@ -576,6 +576,23 @@ static void apply_active_map(VP9_COMP *cpi) {
   }
 }
 
+// The ROI map is sized for the frame dimensions at the time it was set
+// (vp9_set_roi_map() requires an exact match). If this frame has a different
+// size (after vpx_codec_enc_config_set(), an internal resize or for another
+// spatial layer), the map does not describe it, so disable ROI, as libaom
+// does, and clear its segmentation. A new map may be set for the new size.
+static void disable_roi_on_size_mismatch(VP9_COMP *cpi) {
+  VP9_COMMON *const cm = &cpi->common;
+  if (!cpi->roi.enabled ||
+      ((int)cpi->roi.rows == cm->mi_rows && (int)cpi->roi.cols == cm->mi_cols))
+    return;
+  cpi->roi.enabled = 0;
+  vp9_reset_segment_features(&cm->seg);
+  if (cpi->segmentation_map != NULL) {
+    memset(cpi->segmentation_map, 0, cm->mi_rows * cm->mi_cols);
+  }
+}
+
 static void apply_roi_map(VP9_COMP *cpi) {
   VP9_COMMON *cm = &cpi->common;
   struct segmentation *const seg = &cm->seg;
@@ -591,6 +608,7 @@ static void apply_roi_map(VP9_COMP *cpi) {
   // realtime mode.
   if (cpi->oxcf.mode != REALTIME || cpi->oxcf.speed < 5) return;
   if (!roi->enabled) return;
+  assert((int)roi->rows == cm->mi_rows && (int)roi->cols == cm->mi_cols);
 
   memcpy(&ref_frame, roi->ref_frame, sizeof(ref_frame));
 
@@ -1468,6 +1486,7 @@ static void update_frame_size(VP9_COMP *cpi) {
          cm->mi_rows * cm->mi_cols * sizeof(*cpi->mbmi_ext_base));
 
   set_tile_limits(cpi);
+  disable_roi_on_size_mismatch(cpi);
 }
 
 static void init_buffer_indices(VP9_COMP *cpi) {
