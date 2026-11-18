@@ -541,9 +541,19 @@ void vp9_model_rd_from_var_lapndz(unsigned int var, unsigned int n_log2,
     *dist = 0;
   } else {
     int d_q10, r_q10;
-    const uint64_t xsq_q10_64 =
-        (((uint64_t)qstep * qstep << (n_log2 + 10)) + (var >> 1)) / var;
-    const int xsq_q10 = (int)VPXMIN(xsq_q10_64, MAX_XSQ_Q10);
+    // xsq_q10 = min(num / var, MAX_XSQ_Q10), computed without the (slow)
+    // 64-bit division when the result is clamped, which is common for well
+    // predicted blocks, and with a 32-bit division when num fits.
+    const uint64_t num =
+        ((uint64_t)qstep * qstep << (n_log2 + 10)) + (var >> 1);
+    int xsq_q10;
+    if (num >= (uint64_t)MAX_XSQ_Q10 * var) {
+      xsq_q10 = (int)MAX_XSQ_Q10;
+    } else if (num <= UINT32_MAX) {
+      xsq_q10 = (int)((uint32_t)num / var);
+    } else {
+      xsq_q10 = (int)(num / var);
+    }
     model_rd_norm(xsq_q10, &r_q10, &d_q10);
     *rate = ROUND_POWER_OF_TWO(r_q10 << n_log2, 10 - VP9_PROB_COST_SHIFT);
     *dist = (var * (int64_t)d_q10 + 512) >> 10;

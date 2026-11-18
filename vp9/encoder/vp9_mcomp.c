@@ -1015,6 +1015,38 @@ static INLINE void calc_int_cost_list(const MACROBLOCK *x, const MV *ref_mv,
   }
 }
 
+#ifdef __clang_analyzer__
+#define DECLARE_PATTERN_SADS(name, size) unsigned int name[size] = { 0 }
+#else
+#define DECLARE_PATTERN_SADS(name, size) unsigned int name[size]
+#endif
+
+// Computes the SADs of the 'num' candidate MVs (br, bc) + cands[i], all of
+// which must be within the MV limits. The SADs are computed 4 at a time with
+// sdx4df, which returns the same values as sdf.
+static INLINE void pattern_sads(const vp9_variance_fn_ptr_t *vfp,
+                                const struct buf_2d *what,
+                                const struct buf_2d *in_what, int br, int bc,
+                                const MV *cands, int num, unsigned int *sads) {
+  int i = 0;
+  for (; i + 4 <= num; i += 4) {
+    const uint8_t *addrs[4];
+    int j;
+    for (j = 0; j < 4; ++j) {
+      const MV *const c = &cands[i + j];
+      const MV mv = { br + c->row, bc + c->col };
+      addrs[j] = get_buf_from_mv(in_what, &mv);
+    }
+    vfp->sdx4df(what->buf, what->stride, addrs, in_what->stride, sads + i);
+  }
+  for (; i < num; ++i) {
+    const MV *const c = &cands[i];
+    const MV mv = { br + c->row, bc + c->col };
+    sads[i] = vfp->sdf(what->buf, what->stride, get_buf_from_mv(in_what, &mv),
+                       in_what->stride);
+  }
+}
+
 // Generic pattern search function that searches over multiple scales.
 // Each scale can have a different number of candidates and shape of
 // candidates as indicated in the num_candidates and candidates arrays
@@ -1059,12 +1091,13 @@ static int vp9_pattern_search(
     for (t = 0; t <= s; ++t) {
       int best_site = -1;
       if (check_bounds(&x->mv_limits, br, bc, 1 << t)) {
+        DECLARE_PATTERN_SADS(sads, MAX_PATTERN_CANDIDATES);
+        pattern_sads(vfp, what, in_what, br, bc, candidates[t],
+                     num_candidates[t], sads);
         for (i = 0; i < num_candidates[t]; i++) {
           const MV this_mv = { br + candidates[t][i].row,
                                bc + candidates[t][i].col };
-          thissad =
-              vfp->sdf(what->buf, what->stride,
-                       get_buf_from_mv(in_what, &this_mv), in_what->stride);
+          thissad = (int)sads[i];
           CHECK_BETTER
         }
       } else {
@@ -1101,12 +1134,13 @@ static int vp9_pattern_search(
       // No need to search all 6 points the 1st time if initial search was used
       if (!do_init_search || s != best_init_s) {
         if (check_bounds(&x->mv_limits, br, bc, 1 << s)) {
+          DECLARE_PATTERN_SADS(sads, MAX_PATTERN_CANDIDATES);
+          pattern_sads(vfp, what, in_what, br, bc, candidates[s],
+                       num_candidates[s], sads);
           for (i = 0; i < num_candidates[s]; i++) {
             const MV this_mv = { br + candidates[s][i].row,
                                  bc + candidates[s][i].col };
-            thissad =
-                vfp->sdf(what->buf, what->stride,
-                         get_buf_from_mv(in_what, &this_mv), in_what->stride);
+            thissad = (int)sads[i];
             CHECK_BETTER
           }
         } else {
@@ -1233,12 +1267,13 @@ static int vp9_pattern_search_sad(
     for (t = 0; t <= s; ++t) {
       int best_site = -1;
       if (check_bounds(&x->mv_limits, br, bc, 1 << t)) {
+        DECLARE_PATTERN_SADS(sads, MAX_PATTERN_CANDIDATES);
+        pattern_sads(vfp, what, in_what, br, bc, candidates[t],
+                     num_candidates[t], sads);
         for (i = 0; i < num_candidates[t]; i++) {
           const MV this_mv = { br + candidates[t][i].row,
                                bc + candidates[t][i].col };
-          thissad =
-              vfp->sdf(what->buf, what->stride,
-                       get_buf_from_mv(in_what, &this_mv), in_what->stride);
+          thissad = (int)sads[i];
           CHECK_BETTER
         }
       } else {
@@ -1275,12 +1310,13 @@ static int vp9_pattern_search_sad(
     for (; s >= do_sad; s--) {
       if (!do_init_search || s != best_init_s) {
         if (check_bounds(&x->mv_limits, br, bc, 1 << s)) {
+          DECLARE_PATTERN_SADS(sads, MAX_PATTERN_CANDIDATES);
+          pattern_sads(vfp, what, in_what, br, bc, candidates[s],
+                       num_candidates[s], sads);
           for (i = 0; i < num_candidates[s]; i++) {
             const MV this_mv = { br + candidates[s][i].row,
                                  bc + candidates[s][i].col };
-            thissad =
-                vfp->sdf(what->buf, what->stride,
-                         get_buf_from_mv(in_what, &this_mv), in_what->stride);
+            thissad = (int)sads[i];
             CHECK_BETTER
           }
         } else {
@@ -1349,12 +1385,13 @@ static int vp9_pattern_search_sad(
       cost_list[0] = bestsad;
       if (!do_init_search || s != best_init_s) {
         if (check_bounds(&x->mv_limits, br, bc, 1 << s)) {
+          DECLARE_PATTERN_SADS(sads, MAX_PATTERN_CANDIDATES);
+          pattern_sads(vfp, what, in_what, br, bc, candidates[s],
+                       num_candidates[s], sads);
           for (i = 0; i < num_candidates[s]; i++) {
             const MV this_mv = { br + candidates[s][i].row,
                                  bc + candidates[s][i].col };
-            cost_list[i + 1] = thissad =
-                vfp->sdf(what->buf, what->stride,
-                         get_buf_from_mv(in_what, &this_mv), in_what->stride);
+            cost_list[i + 1] = thissad = (int)sads[i];
             CHECK_BETTER
           }
         } else {
@@ -1433,12 +1470,9 @@ static int vp9_pattern_search_sad(
     if (cost_list[0] == INT_MAX) {
       cost_list[0] = bestsad;
       if (check_bounds(&x->mv_limits, br, bc, 1)) {
-        for (i = 0; i < 4; i++) {
-          const MV this_mv = { br + neighbors[i].row, bc + neighbors[i].col };
-          cost_list[i + 1] =
-              vfp->sdf(what->buf, what->stride,
-                       get_buf_from_mv(in_what, &this_mv), in_what->stride);
-        }
+        DECLARE_PATTERN_SADS(sads, 4);
+        pattern_sads(vfp, what, in_what, br, bc, neighbors, 4, sads);
+        for (i = 0; i < 4; i++) cost_list[i + 1] = (int)sads[i];
       } else {
         for (i = 0; i < 4; i++) {
           const MV this_mv = { br + neighbors[i].row, bc + neighbors[i].col };
