@@ -8,6 +8,7 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <assert.h>
 #include <immintrin.h>
 #include "./vpx_dsp_rtcd.h"
 #include "vpx_dsp/x86/convolve.h"
@@ -347,7 +348,7 @@ static void vpx_highbd_filter_block1d8_h8_avx2(
   pack_filters(filter, ff);
 
   src_ptr -= 3;
-  do {
+  while (height > 1) {
     pack_8x2_pixels(src_ptr, src_pitch, signal);
     filter_8x1_pixels(signal, ff, &res0);
     filter_8x1_pixels(&signal[4], ff, &res1);
@@ -355,7 +356,7 @@ static void vpx_highbd_filter_block1d8_h8_avx2(
     height -= 2;
     src_ptr += src_pitch << 1;
     dst_ptr += dst_pitch << 1;
-  } while (height > 1);
+  }
 
   if (height > 0) {
     pack_8x1_pixels(src_ptr, signal);
@@ -467,14 +468,14 @@ static void vpx_highbd_filter_block1d8_h2_avx2(
   pack_2t_filter(filter, &ff);
 
   src_ptr -= 3;
-  do {
+  while (height > 1) {
     pack_8x2_2t_pixels(src_ptr, src_pitch, signal);
     filter_16_2t_pixels(signal, &ff, &res0, &res1);
     store_8x2_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
     height -= 2;
     src_ptr += src_pitch << 1;
     dst_ptr += dst_pitch << 1;
-  } while (height > 1);
+  }
 
   if (height > 0) {
     pack_8x1_2t_pixels(src_ptr, signal);
@@ -566,28 +567,80 @@ static INLINE void update_pixels(__m256i *sig) {
   }
 }
 
+static INLINE void store_8x1_avg_pixels(const __m256i *y0, const __m256i *mask,
+                                        uint16_t *dst);
+
+static INLINE __m256i pack_hbd_2rows_epi16(const __m128i r0, const __m128i r1) {
+  return _mm256_inserti128_si256(
+      _mm256_castsi128_si256(_mm_unpacklo_epi16(r0, r1)),
+      _mm_unpackhi_epi16(r0, r1), 1);
+}
+
+static void filter_8x1_v8_tail_pixels(const uint16_t *src_ptr,
+                                      ptrdiff_t src_pitch, const __m256i *ff,
+                                      const __m256i *max, uint16_t *dst_ptr,
+                                      const int avg) {
+  const __m128i s0 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + 0 * src_pitch));
+  const __m128i s1 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + 1 * src_pitch));
+  const __m128i s2 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + 2 * src_pitch));
+  const __m128i s3 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + 3 * src_pitch));
+  const __m128i s4 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + 4 * src_pitch));
+  const __m128i s5 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + 5 * src_pitch));
+  const __m128i s6 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + 6 * src_pitch));
+  const __m128i s7 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + 7 * src_pitch));
+  __m256i row_sig[4], res0;
+  row_sig[0] = pack_hbd_2rows_epi16(s0, s1);
+  row_sig[1] = pack_hbd_2rows_epi16(s2, s3);
+  row_sig[2] = pack_hbd_2rows_epi16(s4, s5);
+  row_sig[3] = pack_hbd_2rows_epi16(s6, s7);
+  filter_8x1_pixels(row_sig, ff, &res0);
+  if (avg) {
+    store_8x1_avg_pixels(&res0, max, dst_ptr);
+  } else {
+    store_8x1_pixels(&res0, max, dst_ptr);
+  }
+}
+
 static void vpx_highbd_filter_block1d8_v8_avx2(
     const uint16_t *src_ptr, ptrdiff_t src_pitch, uint16_t *dst_ptr,
     ptrdiff_t dst_pitch, uint32_t height, const int16_t *filter, int bd) {
-  __m256i signal[9], res0, res1;
   const __m256i max = _mm256_set1_epi16((1 << bd) - 1);
-
   __m256i ff[4];
+
+  assert(height > 0);
   pack_filters(filter, ff);
 
-  pack_8x9_init(src_ptr, src_pitch, signal);
+  if (height & 1) {
+    const ptrdiff_t tail = (ptrdiff_t)(height - 1);
+    filter_8x1_v8_tail_pixels(src_ptr + tail * src_pitch, src_pitch, ff, &max,
+                              dst_ptr + tail * dst_pitch, 0);
+    if (--height == 0) return;
+  }
 
-  do {
-    pack_8x9_pixels(src_ptr, src_pitch, signal);
+  {
+    __m256i signal[9], res0, res1;
+    pack_8x9_init(src_ptr, src_pitch, signal);
 
-    filter_8x9_pixels(signal, ff, &res0, &res1);
-    store_8x2_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
-    update_pixels(signal);
+    do {
+      pack_8x9_pixels(src_ptr, src_pitch, signal);
 
-    src_ptr += src_pitch << 1;
-    dst_ptr += dst_pitch << 1;
-    height -= 2;
-  } while (height > 0);
+      filter_8x9_pixels(signal, ff, &res0, &res1);
+      store_8x2_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
+      update_pixels(signal);
+
+      src_ptr += src_pitch << 1;
+      dst_ptr += dst_pitch << 1;
+      height -= 2;
+    } while (height > 0);
+  }
 }
 
 static void pack_16x9_init(const uint16_t *src, ptrdiff_t pitch, __m256i *sig) {
@@ -696,24 +749,36 @@ static void update_16x9_pixels(__m256i *sig) {
 static void vpx_highbd_filter_block1d16_v8_avx2(
     const uint16_t *src_ptr, ptrdiff_t src_pitch, uint16_t *dst_ptr,
     ptrdiff_t dst_pitch, uint32_t height, const int16_t *filter, int bd) {
-  __m256i signal[17], res0, res1;
   const __m256i max = _mm256_set1_epi16((1 << bd) - 1);
-
   __m256i ff[4];
+
+  assert(height > 0);
   pack_filters(filter, ff);
 
-  pack_16x9_init(src_ptr, src_pitch, signal);
+  if (height & 1) {
+    const ptrdiff_t tail = (ptrdiff_t)(height - 1);
+    filter_8x1_v8_tail_pixels(src_ptr + tail * src_pitch, src_pitch, ff, &max,
+                              dst_ptr + tail * dst_pitch, 0);
+    filter_8x1_v8_tail_pixels(src_ptr + tail * src_pitch + 8, src_pitch, ff,
+                              &max, dst_ptr + tail * dst_pitch + 8, 0);
+    if (--height == 0) return;
+  }
 
-  do {
-    pack_16x9_pixels(src_ptr, src_pitch, signal);
-    filter_16x9_pixels(signal, ff, &res0, &res1);
-    store_16x2_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
-    update_16x9_pixels(signal);
+  {
+    __m256i signal[17], res0, res1;
+    pack_16x9_init(src_ptr, src_pitch, signal);
 
-    src_ptr += src_pitch << 1;
-    dst_ptr += dst_pitch << 1;
-    height -= 2;
-  } while (height > 0);
+    do {
+      pack_16x9_pixels(src_ptr, src_pitch, signal);
+      filter_16x9_pixels(signal, ff, &res0, &res1);
+      store_16x2_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
+      update_16x9_pixels(signal);
+
+      src_ptr += src_pitch << 1;
+      dst_ptr += dst_pitch << 1;
+      height -= 2;
+    } while (height > 0);
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -887,7 +952,7 @@ static void vpx_highbd_filter_block1d8_h8_avg_avx2(
   pack_filters(filter, ff);
 
   src_ptr -= 3;
-  do {
+  while (height > 1) {
     pack_8x2_pixels(src_ptr, src_pitch, signal);
     filter_8x1_pixels(signal, ff, &res0);
     filter_8x1_pixels(&signal[4], ff, &res1);
@@ -895,7 +960,7 @@ static void vpx_highbd_filter_block1d8_h8_avg_avx2(
     height -= 2;
     src_ptr += src_pitch << 1;
     dst_ptr += dst_pitch << 1;
-  } while (height > 1);
+  }
 
   if (height > 0) {
     pack_8x1_pixels(src_ptr, signal);
@@ -923,6 +988,91 @@ static void vpx_highbd_filter_block1d16_h8_avg_avx2(
     src_ptr += src_pitch;
     dst_ptr += dst_pitch;
   } while (height > 0);
+}
+
+static INLINE void vpx_highbd_filter_block1d4_h8_x_avx2(
+    const uint16_t *src_ptr, ptrdiff_t src_pitch, uint16_t *dst_ptr,
+    ptrdiff_t dst_pitch, uint32_t height, const int16_t *filter, int bd,
+    const int avg) {
+  const __m256i sf0 = _mm256_loadu_si256((const __m256i *)signal_pattern_0);
+  const __m256i sf1 = _mm256_loadu_si256((const __m256i *)signal_pattern_1);
+  const __m256i sf2 = _mm256_loadu_si256((const __m256i *)signal_pattern_2);
+  const __m256i sf_hi0 = _mm256_add_epi8(sf0, _mm256_set1_epi8(2));
+  const __m256i max = _mm256_set1_epi16((1 << bd) - 1);
+  const ptrdiff_t src2_pitch = 2 * src_pitch;
+  const ptrdiff_t dst2_pitch = 2 * dst_pitch;
+  __m256i ff[4];
+
+  assert(height > 0);
+  pack_filters(filter, ff);
+
+  src_ptr -= 3;
+  while (height > 1) {
+    const __m128i s0_lo = _mm_loadu_si128((const __m128i *)src_ptr);
+    const __m128i s1_lo =
+        _mm_loadu_si128((const __m128i *)(src_ptr + src_pitch));
+    const __m128i s0_hi = _mm_loadu_si128((const __m128i *)(src_ptr + 3));
+    const __m128i s1_hi =
+        _mm_loadu_si128((const __m128i *)(src_ptr + src_pitch + 3));
+    const __m256i s_lo =
+        _mm256_inserti128_si256(_mm256_castsi128_si256(s0_lo), s1_lo, 1);
+    const __m256i s_hi =
+        _mm256_inserti128_si256(_mm256_castsi128_si256(s0_hi), s1_hi, 1);
+    __m256i signal[4], res;
+    signal[0] = _mm256_shuffle_epi8(s_lo, sf0);
+    signal[1] = _mm256_shuffle_epi8(s_lo, sf1);
+    signal[2] = _mm256_shuffle_epi8(s_hi, sf_hi0);
+    signal[3] = _mm256_shuffle_epi8(s_hi, sf2);
+    filter_8x1_pixels(signal, ff, &res);
+    res = _mm256_packus_epi32(res, res);
+    res = _mm256_min_epi16(res, max);
+    if (avg) {
+      const __m256i out_reg = mm256_loadu2_epi64(
+          (const __m128i *)dst_ptr, (const __m128i *)(dst_ptr + dst_pitch));
+      res = _mm256_avg_epu16(res, out_reg);
+    }
+    mm256_storeu2_epi64((__m128i *)dst_ptr, (__m128i *)(dst_ptr + dst_pitch),
+                        &res);
+    height -= 2;
+    src_ptr += src2_pitch;
+    dst_ptr += dst2_pitch;
+  }
+
+  if (height > 0) {
+    const __m256i s_lo =
+        _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)src_ptr));
+    const __m256i s_hi =
+        _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(src_ptr + 3)));
+    __m256i signal[4], res;
+    __m128i out_128;
+    signal[0] = _mm256_shuffle_epi8(s_lo, sf0);
+    signal[1] = _mm256_shuffle_epi8(s_lo, sf1);
+    signal[2] = _mm256_shuffle_epi8(s_hi, sf_hi0);
+    signal[3] = _mm256_shuffle_epi8(s_hi, sf2);
+    filter_8x1_pixels(signal, ff, &res);
+    res = _mm256_packus_epi32(res, res);
+    res = _mm256_min_epi16(res, max);
+    out_128 = _mm256_castsi256_si128(res);
+    if (avg) {
+      out_128 =
+          _mm_avg_epu16(out_128, _mm_loadl_epi64((const __m128i *)dst_ptr));
+    }
+    _mm_storel_epi64((__m128i *)dst_ptr, out_128);
+  }
+}
+
+static void vpx_highbd_filter_block1d4_h8_avx2(
+    const uint16_t *src_ptr, ptrdiff_t src_pitch, uint16_t *dst_ptr,
+    ptrdiff_t dst_pitch, uint32_t height, const int16_t *filter, int bd) {
+  vpx_highbd_filter_block1d4_h8_x_avx2(src_ptr, src_pitch, dst_ptr, dst_pitch,
+                                       height, filter, bd, 0);
+}
+
+static void vpx_highbd_filter_block1d4_h8_avg_avx2(
+    const uint16_t *src_ptr, ptrdiff_t src_pitch, uint16_t *dst_ptr,
+    ptrdiff_t dst_pitch, uint32_t height, const int16_t *filter, int bd) {
+  vpx_highbd_filter_block1d4_h8_x_avx2(src_ptr, src_pitch, dst_ptr, dst_pitch,
+                                       height, filter, bd, 1);
 }
 
 static void vpx_highbd_filter_block1d4_h4_avx2(
@@ -993,7 +1143,7 @@ static void vpx_highbd_filter_block1d4_h4_avx2(
   // Repeat for the last row if needed
   if (h > 0) {
     // Load the source
-    src_reg = mm256_loadu2_si128(src_ptr, src_ptr + 4);
+    src_reg = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)src_ptr));
     src_reg_shift_0 = _mm256_shuffle_epi8(src_reg, idx_shift_0);
     src_reg_shift_2 = _mm256_shuffle_epi8(src_reg, idx_shift_2);
 
@@ -1081,8 +1231,7 @@ static void vpx_highbd_filter_block1d8_h4_avx2(
     // Finally combine to get the final dst
     res_reg = _mm256_packus_epi32(res_first, res_last);
     res_reg = _mm256_min_epi16(res_reg, reg_max);
-    mm256_store2_si128((__m128i *)dst_ptr, (__m128i *)(dst_ptr + dst_stride),
-                       &res_reg);
+    mm256_storeu2_si128(dst_ptr, dst_ptr + dst_stride, res_reg);
 
     src_ptr += unrolled_src_stride;
     dst_ptr += unrolled_dst_stride;
@@ -1118,48 +1267,70 @@ static void vpx_highbd_filter_block1d16_h4_avx2(
 static void vpx_highbd_filter_block1d8_v8_avg_avx2(
     const uint16_t *src_ptr, ptrdiff_t src_pitch, uint16_t *dst_ptr,
     ptrdiff_t dst_pitch, uint32_t height, const int16_t *filter, int bd) {
-  __m256i signal[9], res0, res1;
   const __m256i max = _mm256_set1_epi16((1 << bd) - 1);
-
   __m256i ff[4];
+
+  assert(height > 0);
   pack_filters(filter, ff);
 
-  pack_8x9_init(src_ptr, src_pitch, signal);
+  if (height & 1) {
+    const ptrdiff_t tail = (ptrdiff_t)(height - 1);
+    filter_8x1_v8_tail_pixels(src_ptr + tail * src_pitch, src_pitch, ff, &max,
+                              dst_ptr + tail * dst_pitch, 1);
+    if (--height == 0) return;
+  }
 
-  do {
-    pack_8x9_pixels(src_ptr, src_pitch, signal);
+  {
+    __m256i signal[9], res0, res1;
+    pack_8x9_init(src_ptr, src_pitch, signal);
 
-    filter_8x9_pixels(signal, ff, &res0, &res1);
-    store_8x2_avg_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
-    update_pixels(signal);
+    do {
+      pack_8x9_pixels(src_ptr, src_pitch, signal);
 
-    src_ptr += src_pitch << 1;
-    dst_ptr += dst_pitch << 1;
-    height -= 2;
-  } while (height > 0);
+      filter_8x9_pixels(signal, ff, &res0, &res1);
+      store_8x2_avg_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
+      update_pixels(signal);
+
+      src_ptr += src_pitch << 1;
+      dst_ptr += dst_pitch << 1;
+      height -= 2;
+    } while (height > 0);
+  }
 }
 
 static void vpx_highbd_filter_block1d16_v8_avg_avx2(
     const uint16_t *src_ptr, ptrdiff_t src_pitch, uint16_t *dst_ptr,
     ptrdiff_t dst_pitch, uint32_t height, const int16_t *filter, int bd) {
-  __m256i signal[17], res0, res1;
   const __m256i max = _mm256_set1_epi16((1 << bd) - 1);
-
   __m256i ff[4];
+
+  assert(height > 0);
   pack_filters(filter, ff);
 
-  pack_16x9_init(src_ptr, src_pitch, signal);
+  if (height & 1) {
+    const ptrdiff_t tail = (ptrdiff_t)(height - 1);
+    filter_8x1_v8_tail_pixels(src_ptr + tail * src_pitch, src_pitch, ff, &max,
+                              dst_ptr + tail * dst_pitch, 1);
+    filter_8x1_v8_tail_pixels(src_ptr + tail * src_pitch + 8, src_pitch, ff,
+                              &max, dst_ptr + tail * dst_pitch + 8, 1);
+    if (--height == 0) return;
+  }
 
-  do {
-    pack_16x9_pixels(src_ptr, src_pitch, signal);
-    filter_16x9_pixels(signal, ff, &res0, &res1);
-    store_16x2_avg_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
-    update_16x9_pixels(signal);
+  {
+    __m256i signal[17], res0, res1;
+    pack_16x9_init(src_ptr, src_pitch, signal);
 
-    src_ptr += src_pitch << 1;
-    dst_ptr += dst_pitch << 1;
-    height -= 2;
-  } while (height > 0);
+    do {
+      pack_16x9_pixels(src_ptr, src_pitch, signal);
+      filter_16x9_pixels(signal, ff, &res0, &res1);
+      store_16x2_avg_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
+      update_16x9_pixels(signal);
+
+      src_ptr += src_pitch << 1;
+      dst_ptr += dst_pitch << 1;
+      height -= 2;
+    } while (height > 0);
+  }
 }
 
 static void vpx_highbd_filter_block1d8_h2_avg_avx2(
@@ -1172,14 +1343,14 @@ static void vpx_highbd_filter_block1d8_h2_avg_avx2(
   pack_2t_filter(filter, &ff);
 
   src_ptr -= 3;
-  do {
+  while (height > 1) {
     pack_8x2_2t_pixels(src_ptr, src_pitch, signal);
     filter_16_2t_pixels(signal, &ff, &res0, &res1);
     store_8x2_avg_pixels(&res0, &res1, &max, dst_ptr, dst_pitch);
     height -= 2;
     src_ptr += src_pitch << 1;
     dst_ptr += dst_pitch << 1;
-  } while (height > 1);
+  }
 
   if (height > 0) {
     pack_8x1_2t_pixels(src_ptr, signal);
@@ -1277,11 +1448,35 @@ static void vpx_highbd_filter_block1d4_v4_avx2(
   const ptrdiff_t dst_stride_unrolled = dst_stride << 1;
   int h;
 
+  assert(height > 0);
   // Load Kernel
   kernel_reg_128 = _mm_loadu_si128((const __m128i *)kernel);
   kernel_reg = _mm256_broadcastsi128_si256(kernel_reg_128);
   kernel_reg_23 = _mm256_shuffle_epi32(kernel_reg, 0x55);
   kernel_reg_45 = _mm256_shuffle_epi32(kernel_reg, 0xaa);
+
+  if (height & 1) {
+    const ptrdiff_t tail = (ptrdiff_t)(height - 1);
+    const uint16_t *const tail_src = src_ptr + tail * src_stride;
+    const __m128i r0 = _mm_loadl_epi64((const __m128i *)tail_src);
+    const __m128i r1 =
+        _mm_loadl_epi64((const __m128i *)(tail_src + src_stride));
+    const __m128i r2 =
+        _mm_loadl_epi64((const __m128i *)(tail_src + src_stride * 2));
+    const __m128i r3 =
+        _mm_loadl_epi64((const __m128i *)(tail_src + src_stride * 3));
+    const __m128i a0 = _mm_madd_epi16(_mm_unpacklo_epi16(r0, r1),
+                                      _mm256_castsi256_si128(kernel_reg_23));
+    const __m128i a1 = _mm_madd_epi16(_mm_unpacklo_epi16(r2, r3),
+                                      _mm256_castsi256_si128(kernel_reg_45));
+    __m128i res128 = _mm_srai_epi32(
+        _mm_add_epi32(_mm_add_epi32(a0, a1), _mm256_castsi256_si128(reg_round)),
+        CONV8_ROUNDING_BITS);
+    res128 = _mm_packus_epi32(res128, res128);
+    res128 = _mm_min_epi16(res128, _mm256_castsi256_si128(reg_max));
+    _mm_storel_epi64((__m128i *)(dst_ptr + tail * dst_stride), res128);
+    if (--height == 0) return;
+  }
 
   // Row -1 to row 0
   src_reg_m10 = mm256_loadu2_epi64((const __m128i *)src_ptr,
@@ -1289,7 +1484,7 @@ static void vpx_highbd_filter_block1d4_v4_avx2(
 
   // Row 0 to row 1
   src_reg_1 = _mm256_castsi128_si256(
-      _mm_loadu_si128((const __m128i *)(src_ptr + src_stride * 2)));
+      _mm_loadl_epi64((const __m128i *)(src_ptr + src_stride * 2)));
   src_reg_01 = _mm256_permute2x128_si256(src_reg_m10, src_reg_1, 0x21);
 
   // First three rows
@@ -1335,7 +1530,25 @@ static void vpx_highbd_filter_block1d4_v4_avx2(
   }
 }
 
-static void vpx_highbd_filter_block1d8_v4_avx2(
+static void filter_8x1_v4_tail_pixels(
+    const uint16_t *src_ptr, ptrdiff_t src_stride, const __m256i *kernel_reg_23,
+    const __m256i *kernel_reg_45, const __m256i *reg_round,
+    const __m256i *reg_max, uint16_t *dst_ptr) {
+  const __m128i r0 = _mm_loadu_si128((const __m128i *)src_ptr);
+  const __m128i r1 = _mm_loadu_si128((const __m128i *)(src_ptr + src_stride));
+  const __m128i r2 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + src_stride * 2));
+  const __m128i r3 =
+      _mm_loadu_si128((const __m128i *)(src_ptr + src_stride * 3));
+  const __m256i p01 = pack_hbd_2rows_epi16(r0, r1);
+  const __m256i p23 = pack_hbd_2rows_epi16(r2, r3);
+  __m256i res_reg =
+      mm256_madd_add_epi32(&p01, &p23, kernel_reg_23, kernel_reg_45);
+  res_reg = mm256_round_epi32(&res_reg, reg_round, CONV8_ROUNDING_BITS);
+  store_8x1_pixels(&res_reg, reg_max, dst_ptr);
+}
+
+static INLINE void vpx_highbd_filter_block1d8_v4_avx2(
     const uint16_t *src_ptr, ptrdiff_t src_stride, uint16_t *dst_ptr,
     ptrdiff_t dst_stride, uint32_t height, const int16_t *kernel, int bd) {
   // We will load two rows of pixels and rearrange them into the form
@@ -1362,11 +1575,20 @@ static void vpx_highbd_filter_block1d8_v4_avx2(
   const ptrdiff_t dst_stride_unrolled = dst_stride << 1;
   int h;
 
+  assert(height > 0);
   // Load Kernel
   kernel_reg_128 = _mm_loadu_si128((const __m128i *)kernel);
   kernel_reg = _mm256_broadcastsi128_si256(kernel_reg_128);
   kernel_reg_23 = _mm256_shuffle_epi32(kernel_reg, 0x55);
   kernel_reg_45 = _mm256_shuffle_epi32(kernel_reg, 0xaa);
+
+  if (height & 1) {
+    const ptrdiff_t tail = (ptrdiff_t)(height - 1);
+    filter_8x1_v4_tail_pixels(src_ptr + tail * src_stride, src_stride,
+                              &kernel_reg_23, &kernel_reg_45, &reg_round,
+                              &reg_max, dst_ptr + tail * dst_stride);
+    if (--height == 0) return;
+  }
 
   // Row -1 to row 0
   src_reg_m10 = mm256_loadu2_si128((const __m128i *)src_ptr,
@@ -1417,8 +1639,7 @@ static void vpx_highbd_filter_block1d8_v4_avx2(
     res_reg = _mm256_min_epi16(res_reg, reg_max);
 
     // Save the result
-    mm256_store2_si128((__m128i *)dst_ptr, (__m128i *)(dst_ptr + dst_stride),
-                       &res_reg);
+    mm256_storeu2_si128(dst_ptr, dst_ptr + dst_stride, res_reg);
 
     // Update the source by two rows
     src_ptr += src_stride_unrolled;
@@ -1440,14 +1661,12 @@ static void vpx_highbd_filter_block1d16_v4_avx2(
 }
 
 // From vpx_dsp/x86/vpx_high_subpixel_8t_sse2.asm.
-highbd_filter8_1dfunction vpx_highbd_filter_block1d4_h8_sse2;
 highbd_filter8_1dfunction vpx_highbd_filter_block1d4_v8_sse2;
 
 // From vpx_dsp/x86/vpx_high_subpixel_bilinear_sse2.asm.
 highbd_filter8_1dfunction vpx_highbd_filter_block1d4_h2_sse2;
 highbd_filter8_1dfunction vpx_highbd_filter_block1d4_v2_sse2;
 
-#define vpx_highbd_filter_block1d4_h8_avx2 vpx_highbd_filter_block1d4_h8_sse2
 #define vpx_highbd_filter_block1d4_h2_avx2 vpx_highbd_filter_block1d4_h2_sse2
 #define vpx_highbd_filter_block1d4_v8_avx2 vpx_highbd_filter_block1d4_v8_sse2
 #define vpx_highbd_filter_block1d4_v2_avx2 vpx_highbd_filter_block1d4_v2_sse2
@@ -1472,15 +1691,12 @@ HIGH_FUN_CONV_1D(vert, y0_q4, y_step_q4, v,
 HIGH_FUN_CONV_2D(, avx2, 0)
 
 // From vpx_dsp/x86/vpx_high_subpixel_8t_sse2.asm.
-highbd_filter8_1dfunction vpx_highbd_filter_block1d4_h8_avg_sse2;
 highbd_filter8_1dfunction vpx_highbd_filter_block1d4_v8_avg_sse2;
 
 // From vpx_dsp/x86/vpx_high_subpixel_bilinear_sse2.asm.
 highbd_filter8_1dfunction vpx_highbd_filter_block1d4_h2_avg_sse2;
 highbd_filter8_1dfunction vpx_highbd_filter_block1d4_v2_avg_sse2;
 
-#define vpx_highbd_filter_block1d4_h8_avg_avx2 \
-  vpx_highbd_filter_block1d4_h8_avg_sse2
 #define vpx_highbd_filter_block1d4_h2_avg_avx2 \
   vpx_highbd_filter_block1d4_h2_avg_sse2
 #define vpx_highbd_filter_block1d4_v8_avg_avx2 \

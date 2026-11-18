@@ -2087,6 +2087,152 @@ TEST(AVX2_ConvolveTest, UnalignedDstAndSmallHorizHeights) {
   }
 }
 
+#if CONFIG_VP9_HIGHBITDEPTH
+TEST(AVX2_ConvolveTest, HighbdOddHeights) {
+  ::libvpx_test::ACMRandom prng(::libvpx_test::ACMRandom::DeterministicSeed());
+  static const ConvolveFunctions *const kFuncs[] = { &convolve8_avx2,
+                                                     &convolve10_avx2,
+                                                     &convolve12_avx2 };
+  for (const ConvolveFunctions *funcs : kFuncs) {
+    const int bd = funcs->use_highbd_;
+    auto rand_px = [&prng, bd]() -> uint16_t {
+      return (bd == 8) ? prng.Rand8Extremes()
+                       : static_cast<uint16_t>(
+                             (prng.Rand8Extremes() << (bd - 8)) |
+                             (prng.Rand16() & ((1 << (bd - 8)) - 1)));
+    };
+    for (int w : { 4, 8, 16, 32, 64 }) {
+      for (int h : { 1, 2, 3, 5, 15 }) {
+        const int tap_pad = 3;
+        const int src_stride = (w == 4) ? (w + 2 * tap_pad + 1) : (w + 16);
+        const int dst_stride = w + 1;
+        const int dst_offset = 1;
+        const size_t src_elems =
+            static_cast<size_t>(h + 2 * tap_pad + 1) * src_stride;
+        const size_t dst_elems =
+            static_cast<size_t>(h) * dst_stride + dst_offset;
+        std::vector<uint16_t> src_buf(src_elems);
+        std::vector<uint16_t> init_buf(dst_elems);
+        std::vector<uint16_t> ref_buf(dst_elems);
+        std::vector<uint16_t> avx2_buf(dst_elems);
+        for (size_t i = 0; i < src_elems; ++i) {
+          src_buf[i] = rand_px();
+        }
+        const uint16_t *const src16 =
+            src_buf.data() + tap_pad * src_stride + tap_pad;
+        const uint8_t *const src = CAST_TO_BYTEPTR(src16);
+        uint16_t *const ref16 = ref_buf.data() + dst_offset;
+        uint8_t *const avx2 = CAST_TO_BYTEPTR(avx2_buf.data() + dst_offset);
+
+        for (int bank : { 0, 1, 2, 3, 4 }) {
+          const InterpKernel *filters =
+              vp9_filter_kernels[static_cast<INTERP_FILTER>(bank)];
+          for (int avg = 0; avg < 2; ++avg) {
+            for (size_t i = 0; i < dst_elems; ++i) {
+              init_buf[i] = rand_px();
+            }
+
+            ref_buf = init_buf;
+            avx2_buf = init_buf;
+            if (avg == 0) {
+              vpx_highbd_convolve8_horiz_c(src16, src_stride, ref16, dst_stride,
+                                           filters, 3, 16, 0, 16, w, h, bd);
+            } else {
+              vpx_highbd_convolve8_avg_horiz_c(src16, src_stride, ref16,
+                                               dst_stride, filters, 3, 16, 0,
+                                               16, w, h, bd);
+            }
+            ASM_REGISTER_STATE_CHECK(funcs->h8_[avg](src, src_stride, avx2,
+                                                     dst_stride, filters, 3, 16,
+                                                     0, 16, w, h));
+            EXPECT_EQ(ref_buf, avx2_buf)
+                << "h8 bd=" << bd << " avg=" << avg << " bank=" << bank
+                << " w=" << w << " h=" << h;
+
+            ref_buf = init_buf;
+            avx2_buf = init_buf;
+            if (avg == 0) {
+              vpx_highbd_convolve8_vert_c(src16, src_stride, ref16, dst_stride,
+                                          filters, 0, 16, 5, 16, w, h, bd);
+            } else {
+              vpx_highbd_convolve8_avg_vert_c(src16, src_stride, ref16,
+                                              dst_stride, filters, 0, 16, 5, 16,
+                                              w, h, bd);
+            }
+            ASM_REGISTER_STATE_CHECK(funcs->v8_[avg](src, src_stride, avx2,
+                                                     dst_stride, filters, 0, 16,
+                                                     5, 16, w, h));
+            EXPECT_EQ(ref_buf, avx2_buf)
+                << "v8 bd=" << bd << " avg=" << avg << " bank=" << bank
+                << " w=" << w << " h=" << h;
+
+            ref_buf = init_buf;
+            avx2_buf = init_buf;
+            if (avg == 0) {
+              vpx_highbd_convolve8_c(src16, src_stride, ref16, dst_stride,
+                                     filters, 3, 16, 5, 16, w, h, bd);
+            } else {
+              vpx_highbd_convolve8_avg_c(src16, src_stride, ref16, dst_stride,
+                                         filters, 3, 16, 5, 16, w, h, bd);
+            }
+            ASM_REGISTER_STATE_CHECK(funcs->hv8_[avg](src, src_stride, avx2,
+                                                      dst_stride, filters, 3,
+                                                      16, 5, 16, w, h));
+            EXPECT_EQ(ref_buf, avx2_buf)
+                << "hv8 bd=" << bd << " avg=" << avg << " bank=" << bank
+                << " w=" << w << " h=" << h;
+          }
+        }
+      }
+    }
+
+    // Tightly-sized horizontal source buffer (no trailing padding past last
+    // row) to catch any overread in 4-wide horizontal AVX2 filtering.
+    {
+      const int w = 4;
+      for (int h : { 1, 2, 3, 5 }) {
+        const int tap_pad = 3;
+        const int src_stride = w + 2 * tap_pad + 1;
+        std::vector<uint16_t> tight_h_src(h * src_stride);
+        std::vector<uint16_t> init_buf(w * h);
+        std::vector<uint16_t> ref_buf(w * h);
+        std::vector<uint16_t> avx2_buf(w * h);
+        for (size_t i = 0; i < tight_h_src.size(); ++i) {
+          tight_h_src[i] = rand_px();
+        }
+        for (int i = 0; i < w * h; ++i) {
+          init_buf[i] = rand_px();
+        }
+        const uint16_t *const src16 = tight_h_src.data() + tap_pad;
+        const uint8_t *const src = CAST_TO_BYTEPTR(src16);
+        for (int bank : { EIGHTTAP, FOURTAP }) {
+          const InterpKernel *filters =
+              vp9_filter_kernels[static_cast<INTERP_FILTER>(bank)];
+          for (int avg = 0; avg < 2; ++avg) {
+            ref_buf = init_buf;
+            avx2_buf = init_buf;
+            if (avg == 0) {
+              vpx_highbd_convolve8_horiz_c(src16, src_stride, ref_buf.data(), w,
+                                           filters, 3, 16, 0, 16, w, h, bd);
+            } else {
+              vpx_highbd_convolve8_avg_horiz_c(src16, src_stride,
+                                               ref_buf.data(), w, filters, 3,
+                                               16, 0, 16, w, h, bd);
+            }
+            ASM_REGISTER_STATE_CHECK(funcs->h8_[avg](
+                src, src_stride, CAST_TO_BYTEPTR(avx2_buf.data()), w, filters,
+                3, 16, 0, 16, w, h));
+            EXPECT_EQ(ref_buf, avx2_buf)
+                << "tight_h bd=" << bd << " bank=" << bank << " avg=" << avg
+                << " w=" << w << " h=" << h;
+          }
+        }
+      }
+    }
+  }
+}
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+
 #if !CONFIG_REALTIME_ONLY && CONFIG_VP9_ENCODER
 #if CONFIG_VP9_HIGHBITDEPTH
 const ConvolveFunctions12Tap convolve12Tap_8bit_avx2(
