@@ -19,6 +19,7 @@
 #include "vpx_ports/compiler_attributes.h"
 
 #if !CONFIG_EMULATE_HARDWARE
+#include "vpx_dsp/x86/txfm_common_avx2.h"
 static INLINE __m256i pair_set_epi16_avx2(int a, int b) {
   const uint32_t pair =
       ((uint32_t)(uint16_t)(int16_t)b << 16) | (uint16_t)(int16_t)a;
@@ -371,6 +372,142 @@ void vp9_iht16x16_256_add_avx2(const tran_low_t *input, uint8_t *dest,
     const __m128i packed = _mm_packus_epi16(_mm256_castsi256_si128(sum),
                                             _mm256_extracti128_si256(sum, 1));
     _mm_storeu_si128((__m128i *)dst_row, packed);
+  }
+}
+static INLINE __m128i pair_set_epi16_128(tran_coef_t a, tran_coef_t b) {
+  return _mm_setr_epi16((int16_t)a, (int16_t)b, (int16_t)a, (int16_t)b,
+                        (int16_t)a, (int16_t)b, (int16_t)a, (int16_t)b);
+}
+
+static INLINE void txfm_butterfly_128(
+    const __m128i a, const __m128i b, const tran_coef_t c00,
+    const tran_coef_t c01, const tran_coef_t c10, const tran_coef_t c11,
+    __m128i *const out0, __m128i *const out1) {
+  const __m128i rnd = _mm_set1_epi32(DCT_CONST_ROUNDING);
+  const __m128i vc0 = pair_set_epi16_128(c00, c01);
+  const __m128i vc1 = pair_set_epi16_128(c10, c11);
+  const __m128i lo = _mm_unpacklo_epi16(a, b);
+  const __m128i hi = _mm_unpackhi_epi16(a, b);
+  const __m128i p0_lo = _mm_srai_epi32(
+      _mm_add_epi32(_mm_madd_epi16(lo, vc0), rnd), DCT_CONST_BITS);
+  const __m128i p0_hi = _mm_srai_epi32(
+      _mm_add_epi32(_mm_madd_epi16(hi, vc0), rnd), DCT_CONST_BITS);
+  const __m128i p1_lo = _mm_srai_epi32(
+      _mm_add_epi32(_mm_madd_epi16(lo, vc1), rnd), DCT_CONST_BITS);
+  const __m128i p1_hi = _mm_srai_epi32(
+      _mm_add_epi32(_mm_madd_epi16(hi, vc1), rnd), DCT_CONST_BITS);
+  *out0 = _mm_packs_epi32(p0_lo, p0_hi);
+  *out1 = _mm_packs_epi32(p1_lo, p1_hi);
+}
+
+static INLINE __m256i load_input_pair_avx2(const tran_low_t *const r0,
+                                           const tran_low_t *const r1) {
+#if CONFIG_VP9_HIGHBITDEPTH
+  const __m256i lo = _mm256_loadu_si256((const __m256i *)r0);
+  const __m256i hi = _mm256_loadu_si256((const __m256i *)r1);
+  return _mm256_permute4x64_epi64(_mm256_packs_epi32(lo, hi), 0xD8);
+#else
+  return pack_m128i_avx2(_mm_loadu_si128((const __m128i *)r0),
+                         _mm_loadu_si128((const __m128i *)r1));
+#endif
+}
+
+// Performs 1D 8-point IDCT on packed rows in[0..3] = { [r0|r1], [r2|r3],
+// [r4|r5], [r6|r7] } and outputs out[0..3] = { [r0|r4], [r1|r5], [r2|r6],
+// [r3|r7] }.
+static INLINE void idct8x8_1d_avx2(const __m256i *const in,
+                                   __m256i *const out) {
+  const __m256i oc0 = pack_pair2_epi16_avx2(cospi_28_64, -cospi_4_64,
+                                            cospi_12_64, -cospi_20_64);
+  const __m256i oc1 =
+      pack_pair2_epi16_avx2(cospi_4_64, cospi_28_64, cospi_20_64, cospi_12_64);
+  const __m256i ec0 = pack_pair2_epi16_avx2(cospi_16_64, -cospi_16_64,
+                                            cospi_24_64, -cospi_8_64);
+  const __m256i ec1 =
+      pack_pair2_epi16_avx2(cospi_16_64, cospi_16_64, cospi_8_64, cospi_24_64);
+  const __m256i r15 = _mm256_permute2x128_si256(in[0], in[2], 0x31);
+  const __m256i r73 = _mm256_permute2x128_si256(in[3], in[1], 0x31);
+  const __m256i r02 = _mm256_permute2x128_si256(in[0], in[1], 0x20);
+  const __m256i r46 = _mm256_permute2x128_si256(in[2], in[3], 0x20);
+  __m256i t45, t76, s12, s03, s01, s32, e01, e32, t47, t56, u47, u56;
+  __m128i s5, s6;
+  __m256i u7s6, u4s5, r01, r76, r32, r45;
+
+  txfm_butterfly2_256(r15, r73, &oc0, &oc1, &t45, &t76);
+  txfm_butterfly2_256(r02, r46, &ec0, &ec1, &s12, &s03);
+
+  s01 = _mm256_permute2x128_si256(s03, s12, 0x20);
+  s32 = _mm256_permute2x128_si256(s03, s12, 0x31);
+  e01 = _mm256_add_epi16(s01, s32);
+  e32 = _mm256_sub_epi16(s01, s32);
+
+  t47 = _mm256_permute2x128_si256(t45, t76, 0x20);
+  t56 = _mm256_permute2x128_si256(t45, t76, 0x31);
+  u47 = _mm256_add_epi16(t47, t56);
+  u56 = _mm256_sub_epi16(t47, t56);
+  txfm_butterfly_128(_mm256_extracti128_si256(u56, 1),
+                     _mm256_castsi256_si128(u56), cospi_16_64, -cospi_16_64,
+                     cospi_16_64, cospi_16_64, &s5, &s6);
+
+  u7s6 = pack_m128i_avx2(_mm256_extracti128_si256(u47, 1), s6);
+  u4s5 = pack_m128i_avx2(_mm256_castsi256_si128(u47), s5);
+  r01 = _mm256_add_epi16(e01, u7s6);
+  r76 = _mm256_sub_epi16(e01, u7s6);
+  r32 = _mm256_add_epi16(e32, u4s5);
+  r45 = _mm256_sub_epi16(e32, u4s5);
+
+  out[0] = _mm256_permute2x128_si256(r01, r45, 0x20);
+  out[1] = _mm256_permute2x128_si256(r01, r45, 0x31);
+  out[2] = _mm256_permute2x128_si256(r32, r76, 0x31);
+  out[3] = _mm256_permute2x128_si256(r32, r76, 0x20);
+}
+
+void vp9_iht8x8_64_add_avx2(const tran_low_t *input, uint8_t *dest, int stride,
+                            int tx_type) {
+  __m256i in[4], p0[4], b[4], p1[4];
+  const __m256i rnd = _mm256_set1_epi16(16);
+  int i;
+
+  assert(input != NULL);
+  assert(dest != NULL);
+  assert(stride >= 8);
+  assert(tx_type >= DCT_DCT && tx_type <= ADST_ADST);
+
+  in[0] = load_input_pair_avx2(input + 0 * 8, input + 4 * 8);
+  in[1] = load_input_pair_avx2(input + 1 * 8, input + 5 * 8);
+  in[2] = load_input_pair_avx2(input + 2 * 8, input + 6 * 8);
+  in[3] = load_input_pair_avx2(input + 3 * 8, input + 7 * 8);
+
+  transpose_8x8_half_avx2(in, b);
+  for (i = 0; i < 4; ++i) in[i] = _mm256_permute4x64_epi64(b[i], 0xD8);
+
+  if (tx_type == DCT_ADST || tx_type == ADST_ADST) {
+    adst8x8_1d_avx2(in, p0);
+  } else {
+    idct8x8_1d_avx2(in, p0);
+  }
+
+  transpose_8x8_half_avx2(p0, b);
+  for (i = 0; i < 4; ++i) in[i] = _mm256_permute4x64_epi64(b[i], 0xD8);
+
+  if (tx_type == ADST_DCT || tx_type == ADST_ADST) {
+    adst8x8_1d_avx2(in, p1);
+  } else {
+    idct8x8_1d_avx2(in, p1);
+  }
+
+  for (i = 0; i < 4; ++i) {
+    const __m256i res = _mm256_srai_epi16(_mm256_adds_epi16(p1[i], rnd), 5);
+    uint8_t *const d0 = dest + i * stride;
+    uint8_t *const d1 = dest + (i + 4) * stride;
+    const __m128i dst01 =
+        _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)d0),
+                           _mm_loadl_epi64((const __m128i *)d1));
+    const __m256i sum = _mm256_add_epi16(_mm256_cvtepu8_epi16(dst01), res);
+    const __m128i packed = _mm_packus_epi16(_mm256_castsi256_si128(sum),
+                                            _mm256_extracti128_si256(sum, 1));
+    _mm_storel_epi64((__m128i *)d0, packed);
+    _mm_storel_epi64((__m128i *)d1, _mm_srli_si128(packed, 8));
   }
 }
 #endif  // !CONFIG_EMULATE_HARDWARE

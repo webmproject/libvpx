@@ -79,7 +79,7 @@ if (vpx_config("CONFIG_EMULATE_HARDWARE") ne "yes") {
   # Note that there are more specializations appended when
   # CONFIG_VP9_HIGHBITDEPTH is off.
   specialize qw/vp9_iht4x4_16_add neon sse2 vsx/;
-  specialize qw/vp9_iht8x8_64_add neon sse2 vsx/;
+  specialize qw/vp9_iht8x8_64_add neon sse2 avx2 vsx/;
   specialize qw/vp9_iht16x16_256_add neon sse2 avx2 vsx/;
   if (vpx_config("CONFIG_VP9_HIGHBITDEPTH") ne "yes") {
     # Note that these specializations are appended to the above ones.
@@ -167,7 +167,7 @@ add_proto qw/void vp9_fwht4x4/, "const int16_t *input, tran_low_t *output, int s
 # Note that there are more specializations appended when CONFIG_VP9_HIGHBITDEPTH
 # is off.
 specialize qw/vp9_fht4x4 sse2 neon/;
-specialize qw/vp9_fht8x8 sse2 neon/;
+specialize qw/vp9_fht8x8 avx2 sse2 neon/;
 specialize qw/vp9_fht16x16 avx2 sse2 neon/;
 specialize qw/vp9_fwht4x4/, "$sse2_asm";
 if (vpx_config("CONFIG_VP9_HIGHBITDEPTH") ne "yes") {

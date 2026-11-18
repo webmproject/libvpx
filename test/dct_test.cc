@@ -27,6 +27,7 @@
 #include "vpx/vpx_codec.h"
 #include "vpx/vpx_integer.h"
 #include "vpx_ports/mem.h"
+#include "vpx_ports/vpx_timer.h"
 
 using libvpx_test::ACMRandom;
 using libvpx_test::Buffer;
@@ -640,6 +641,47 @@ TEST_P(TransHT, MemCheck) { RunMemCheck(); }
 
 TEST_P(TransHT, InvAccuracyCheck) { RunInvAccuracyCheck(1); }
 
+TEST_P(TransHT, DISABLED_Speed) {
+  if (pixel_size_ == 1 && bit_depth_ > VPX_BITS_8) return;
+  Buffer<int16_t> in = Buffer<int16_t>(size_, size_, 8, size_ == 4 ? 0 : 16);
+  ASSERT_TRUE(in.Init());
+  Buffer<tran_low_t> coeff = Buffer<tran_low_t>(size_, size_, 0, 16);
+  ASSERT_TRUE(coeff.Init());
+  InitMem();
+  for (int h = 0; h < size_; ++h) {
+    for (int w = 0; w < size_; ++w) {
+      if (pixel_size_ == 1) {
+        in.TopLeftPixel()[h * in.stride() + w] =
+            src_[h * stride_ + w] - dst_[h * stride_ + w];
+      } else {
+        const uint16_t *const src = reinterpret_cast<uint16_t *>(src_);
+        const uint16_t *const dst = reinterpret_cast<uint16_t *>(dst_);
+        in.TopLeftPixel()[h * in.stride() + w] =
+            src[h * stride_ + w] - dst[h * stride_ + w];
+      }
+    }
+  }
+  const int kCount = 500000;
+  vpx_usec_timer timer;
+  vpx_usec_timer_start(&timer);
+  for (int i = 0; i < kCount; ++i) {
+    RunFwdTxfm(in, &coeff);
+  }
+  vpx_usec_timer_mark(&timer);
+  const int64_t fwd_time = vpx_usec_timer_elapsed(&timer);
+
+  vpx_usec_timer_start(&timer);
+  for (int i = 0; i < kCount; ++i) {
+    RunInvTxfm(coeff, dst_);
+  }
+  vpx_usec_timer_mark(&timer);
+  const int64_t inv_time = vpx_usec_timer_elapsed(&timer);
+
+  printf("HT %dx%d tx_type=%d bd=%d px=%d: fwd_time=%" PRId64
+         " us inv_time=%" PRId64 " us\n",
+         size_, size_, tx_type_, bit_depth_, pixel_size_, fwd_time, inv_time);
+}
+
 static const FuncInfo ht_c_func_info[] = {
 #if CONFIG_VP9_HIGHBITDEPTH
   { &vp9_highbd_fht4x4_c, &highbd_iht_wrapper<vp9_highbd_iht4x4_16_add_c>, 4,
@@ -731,6 +773,72 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(VPX_BITS_8, VPX_BITS_10,
                                          VPX_BITS_12)));
 #endif  // HAVE_SSE4_1 && CONFIG_VP9_HIGHBITDEPTH
+
+#if HAVE_AVX2
+static const FuncInfo ht_avx2_func_info[1] = {
+  { &vp9_fht8x8_avx2, &iht_wrapper<vp9_iht8x8_64_add_avx2>, 8, 1 }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, TransHT,
+    ::testing::Combine(::testing::Range(0, 1),
+                       ::testing::Values(ht_avx2_func_info),
+                       ::testing::Range(0, 4), ::testing::Values(VPX_BITS_8)));
+
+#if !CONFIG_EMULATE_HARDWARE
+TEST(AVX2, Iht8x8ExactMatchC) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int dc_thred = 429;
+  const int ac_thred = 729;
+  const int strides[] = { 8, 16, 40 };
+  DECLARE_ALIGNED(16, int16_t, in[64]);
+  DECLARE_ALIGNED(32, tran_low_t, coeff[64]);
+  DECLARE_ALIGNED(32, uint8_t, dst_c[8 * 40]);
+  DECLARE_ALIGNED(32, uint8_t, dst_avx2[8 * 40]);
+
+  for (int tx_type = 0; tx_type < 4; ++tx_type) {
+    for (int trial = 0; trial < 256; ++trial) {
+      if (trial == 0 || trial == 1) {
+        const int16_t val = trial == 0 ? 255 : -255;
+        for (int j = 0; j < 64; ++j) in[j] = val;
+      } else if (trial < 130) {
+        for (int j = 0; j < 64; ++j) in[j] = (rnd.Rand8() & 1) ? 255 : -255;
+      } else {
+        for (int j = 0; j < 64; ++j) {
+          in[j] = static_cast<int16_t>((rnd.Rand16() % 511) - 255);
+        }
+      }
+      vp9_fht8x8_c(in, coeff, 8, tx_type);
+      if (trial < 130 || (trial & 1)) {
+        coeff[0] = (coeff[0] / dc_thred) * dc_thred;
+        for (int j = 1; j < 64; ++j) {
+          coeff[j] = (coeff[j] / ac_thred) * ac_thred;
+        }
+      }
+      for (int stride : strides) {
+        for (int r = 0; r < 8; ++r) {
+          for (int c = 0; c < stride; ++c) {
+            const uint8_t v = rnd.Rand8();
+            dst_c[r * stride + c] = v;
+            dst_avx2[r * stride + c] = v;
+          }
+        }
+        vp9_iht8x8_64_add_c(coeff, dst_c, stride, tx_type);
+        ASM_REGISTER_STATE_CHECK(
+            vp9_iht8x8_64_add_avx2(coeff, dst_avx2, stride, tx_type));
+        for (int r = 0; r < 8; ++r) {
+          for (int c = 0; c < stride; ++c) {
+            ASSERT_EQ(dst_c[r * stride + c], dst_avx2[r * stride + c])
+                << "tx_type=" << tx_type << " trial=" << trial
+                << " stride=" << stride << " r=" << r << " c=" << c;
+          }
+        }
+      }
+    }
+  }
+}
+#endif  // !CONFIG_EMULATE_HARDWARE
+#endif  // HAVE_AVX2
 
 #if HAVE_VSX && !CONFIG_EMULATE_HARDWARE && !CONFIG_VP9_HIGHBITDEPTH
 static const FuncInfo ht_vsx_func_info[3] = {

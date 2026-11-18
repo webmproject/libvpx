@@ -14,8 +14,10 @@
 #include "./vp9_rtcd.h"
 #include "./vpx_config.h"
 #include "./vpx_dsp_rtcd.h"
+#include "vp9/common/vp9_enums.h"
 #include "vpx/vpx_integer.h"
 #include "vpx_dsp/txfm_common.h"
+#include "vpx_dsp/x86/txfm_common_avx2.h"
 #include "vpx_ports/compiler_attributes.h"
 
 #define PAIR256_SET_EPI16(a, b)                                            \
@@ -487,6 +489,101 @@ static VPX_FORCE_INLINE void fdct16_avx2(__m256i *in) {
 static VPX_FORCE_INLINE void fadst16_avx2(__m256i *in) {
   fadst16_16col_avx2(in);
   transpose_16bit_16x16_avx2(in);
+}
+
+// Performs 1D 8-point FDCT on packed rows in[0..3] = { [r0|r1], [r2|r3],
+// [r4|r5], [r6|r7] } and outputs out[0..3] = { [r0|r4], [r1|r5], [r2|r6],
+// [r3|r7] }.
+static INLINE void fdct8x8_1d_avx2(const __m256i *const in,
+                                   __m256i *const out) {
+  const __m256i k2Cospi16 = _mm256_set1_epi16((int16_t)(2 * cospi_16_64));
+  const __m256i kCos0 =
+      pack_pair2_epi16_avx2(cospi_16_64, cospi_16_64, cospi_24_64, cospi_8_64);
+  const __m256i kCos1 = pack_pair2_epi16_avx2(cospi_16_64, -cospi_16_64,
+                                              -cospi_8_64, cospi_24_64);
+  const __m256i kCos2 =
+      pack_pair2_epi16_avx2(cospi_28_64, cospi_4_64, cospi_12_64, cospi_20_64);
+  const __m256i kCos3 = pack_pair2_epi16_avx2(-cospi_4_64, cospi_28_64,
+                                              -cospi_20_64, cospi_12_64);
+  const __m256i r76 = _mm256_permute4x64_epi64(in[3], 0x4E);
+  const __m256i r32 = _mm256_permute4x64_epi64(in[1], 0x4E);
+  const __m256i s01 = _mm256_add_epi16(in[0], r76);
+  const __m256i s32 = _mm256_add_epi16(r32, in[2]);
+  const __m256i s76 = _mm256_sub_epi16(in[0], r76);
+  const __m256i s45 = _mm256_sub_epi16(r32, in[2]);
+  const __m256i x01 = _mm256_add_epi16(s01, s32);
+  const __m256i x32 = _mm256_sub_epi16(s01, s32);
+  const __m256i a_e = _mm256_permute2x128_si256(x01, x32, 0x30);
+  const __m256i b_e = _mm256_permute2x128_si256(x01, x32, 0x21);
+  const __m256i t23_arg = _mm256_permute2x128_si256(
+      _mm256_sub_epi16(s76, s45), _mm256_add_epi16(s76, s45), 0x31);
+  const __m256i t23 = _mm256_mulhrs_epi16(t23_arg, k2Cospi16);
+  const __m256i s47 = _mm256_permute2x128_si256(s45, s76, 0x20);
+  const __m256i sum_o = _mm256_add_epi16(s47, t23);
+  const __m256i sub_o = _mm256_sub_epi16(s47, t23);
+  const __m256i a_o = _mm256_permute2x128_si256(sum_o, sub_o, 0x20);
+  const __m256i b_o = _mm256_permute2x128_si256(sum_o, sub_o, 0x31);
+  __m256i y02, y46, y15, y73;
+
+  txfm_butterfly2_256(a_e, b_e, &kCos0, &kCos1, &y02, &y46);
+  txfm_butterfly2_256(a_o, b_o, &kCos2, &kCos3, &y15, &y73);
+
+  out[0] = _mm256_permute2x128_si256(y02, y46, 0x20);
+  out[1] = y15;
+  out[2] = _mm256_permute2x128_si256(y02, y46, 0x31);
+  out[3] = _mm256_permute2x128_si256(y73, y73, 0x01);
+}
+
+void vp9_fht8x8_avx2(const int16_t *input, tran_low_t *output, int stride,
+                     int tx_type) {
+  __m256i in[4], p0[4], b[4], p1[4];
+  int i;
+
+  assert(input != NULL);
+  assert(output != NULL);
+  assert(stride >= 8);
+  assert(tx_type >= DCT_DCT && tx_type <= ADST_ADST);
+
+  if (tx_type == DCT_DCT) {
+    vpx_fdct8x8_avx2(input, output, stride);
+    return;
+  }
+
+  for (i = 0; i < 4; ++i) {
+    in[i] = _mm256_slli_epi16(
+        pack_m128i_avx2(
+            _mm_loadu_si128((const __m128i *)(input + (2 * i + 0) * stride)),
+            _mm_loadu_si128((const __m128i *)(input + (2 * i + 1) * stride))),
+        2);
+  }
+  if (tx_type == ADST_DCT || tx_type == ADST_ADST) {
+    adst8x8_1d_avx2(in, p0);
+  } else {
+    fdct8x8_1d_avx2(in, p0);
+  }
+  transpose_8x8_half_avx2(p0, b);
+  for (i = 0; i < 4; ++i) in[i] = _mm256_permute4x64_epi64(b[i], 0xD8);
+
+  if (tx_type == DCT_ADST || tx_type == ADST_ADST) {
+    adst8x8_1d_avx2(in, p1);
+  } else {
+    fdct8x8_1d_avx2(in, p1);
+  }
+  transpose_8x8_half_avx2(p1, b);
+  for (i = 0; i < 4; ++i) {
+    const __m256i v = _mm256_permute4x64_epi64(b[i], 0xD8);
+    const __m256i sign = _mm256_srai_epi16(v, 15);
+    const __m256i res = _mm256_srai_epi16(_mm256_sub_epi16(v, sign), 1);
+#if CONFIG_VP9_HIGHBITDEPTH
+    _mm256_storeu_si256((__m256i *)(output + i * 16),
+                        _mm256_cvtepi16_epi32(_mm256_castsi256_si128(res)));
+    _mm256_storeu_si256(
+        (__m256i *)(output + i * 16 + 8),
+        _mm256_cvtepi16_epi32(_mm256_extracti128_si256(res, 1)));
+#else
+    _mm256_storeu_si256((__m256i *)(output + i * 16), res);
+#endif
+  }
 }
 
 // Prevent ThinLTO from inlining the 512-byte stack buffer and large 16x16
