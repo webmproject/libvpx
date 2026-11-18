@@ -27,6 +27,7 @@
 #include "vpx/vpx_codec.h"
 #include "vpx/vpx_integer.h"
 #include "vpx_ports/mem.h"
+#include "vpx_ports/vpx_timer.h"
 
 using libvpx_test::ACMRandom;
 
@@ -579,6 +580,53 @@ TEST_P(FwdTrans8x8DCT, FwdAccuracyCheck) { RunFwdAccuracyCheck(); }
 
 TEST_P(FwdTrans8x8DCT, InvAccuracyCheck) { RunInvAccuracyCheck(); }
 
+TEST_P(FwdTrans8x8DCT, ExactMatchC) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(16, int16_t, input[kNumCoeffs]);
+  DECLARE_ALIGNED(16, tran_low_t, output[kNumCoeffs]);
+  DECLARE_ALIGNED(16, tran_low_t, ref_output[kNumCoeffs]);
+  for (int i = 0; i < 1000; ++i) {
+    for (int j = 0; j < kNumCoeffs; ++j) {
+      input[j] = (rnd.Rand16() & mask_) - (rnd.Rand16() & mask_);
+    }
+#if CONFIG_VP9_HIGHBITDEPTH
+    if (bit_depth_ != VPX_BITS_8) {
+      vpx_highbd_fdct8x8_c(input, ref_output, pitch_);
+    } else {
+      vpx_fdct8x8_c(input, ref_output, pitch_);
+    }
+#else
+    vpx_fdct8x8_c(input, ref_output, pitch_);
+#endif
+    ASM_REGISTER_STATE_CHECK(RunFwdTxfm(input, output, pitch_));
+    for (int j = 0; j < kNumCoeffs; ++j) {
+      ASSERT_EQ(ref_output[j], output[j]) << "Mismatch at index " << j;
+    }
+  }
+}
+
+TEST_P(FwdTrans8x8DCT, DISABLED_Speed) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(16, int16_t, input[kNumCoeffs]);
+  DECLARE_ALIGNED(16, tran_low_t, output[kNumCoeffs]);
+  for (int j = 0; j < kNumCoeffs; ++j) {
+    input[j] = (rnd.Rand16() & mask_) - (rnd.Rand16() & mask_);
+  }
+  const int kNumTests = 1000000;
+  vpx_usec_timer timer;
+  vpx_usec_timer_start(&timer);
+  for (int i = 0; i < kNumTests; ++i) {
+    RunFwdTxfm(input, output, pitch_);
+  }
+  vpx_usec_timer_mark(&timer);
+  const int elapsed = static_cast<int>(vpx_usec_timer_elapsed(&timer));
+  printf("fdct8x8_%db (%s): %d us\n", bit_depth_,
+         ::testing::UnitTest::GetInstance()
+             ->current_test_info()
+             ->test_suite_name(),
+         elapsed);
+}
+
 class FwdTrans8x8HT : public FwdTrans8x8TestBase,
                       public ::testing::TestWithParam<Ht8x8Param> {
  public:
@@ -764,6 +812,13 @@ INSTANTIATE_TEST_SUITE_P(SSSE3, FwdTrans8x8DCT,
                                                       &vpx_idct8x8_64_add_sse2,
                                                       0, VPX_BITS_8)));
 #endif
+
+#if HAVE_AVX2 && !CONFIG_EMULATE_HARDWARE
+INSTANTIATE_TEST_SUITE_P(AVX2, FwdTrans8x8DCT,
+                         ::testing::Values(make_tuple(&vpx_fdct8x8_avx2,
+                                                      &vpx_idct8x8_64_add_c, 0,
+                                                      VPX_BITS_8)));
+#endif  // HAVE_AVX2 && !CONFIG_EMULATE_HARDWARE
 
 #if HAVE_MSA && !CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 INSTANTIATE_TEST_SUITE_P(MSA, FwdTrans8x8DCT,

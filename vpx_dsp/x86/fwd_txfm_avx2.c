@@ -8,7 +8,9 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <assert.h>
 #include <immintrin.h>  // AVX2
+#include <stddef.h>
 #include "./vpx_config.h"
 #include "./vpx_dsp_rtcd.h"
 
@@ -554,3 +556,145 @@ static INLINE void store_fdct32_row_tran_low_avx2(__m256i tr, tran_low_t *curr,
 #undef FDCT32x32_HIGH_PRECISION
 #undef DCT_HIGH_BIT_DEPTH
 #endif  // CONFIG_VP9_HIGHBITDEPTH
+
+static INLINE __m256i pack_pair2_epi16(int16_t lo0, int16_t lo1, int16_t hi0,
+                                       int16_t hi1) {
+  return _mm256_setr_epi16(lo0, lo1, lo0, lo1, lo0, lo1, lo0, lo1, hi0, hi1,
+                           hi0, hi1, hi0, hi1, hi0, hi1);
+}
+
+static INLINE __m256i pack_m128i_avx2(const __m128i lo, const __m128i hi) {
+  return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
+static INLINE void fdct8_butterfly2_avx2(const __m256i a, const __m256i b,
+                                         const __m256i *c0, const __m256i *c1,
+                                         const __m256i *rnd, __m256i *out0,
+                                         __m256i *out1) {
+  const __m256i lo = _mm256_unpacklo_epi16(a, b);
+  const __m256i hi = _mm256_unpackhi_epi16(a, b);
+  const __m256i p0_lo = _mm256_srai_epi32(
+      _mm256_add_epi32(_mm256_madd_epi16(lo, *c0), *rnd), DCT_CONST_BITS);
+  const __m256i p0_hi = _mm256_srai_epi32(
+      _mm256_add_epi32(_mm256_madd_epi16(hi, *c0), *rnd), DCT_CONST_BITS);
+  const __m256i p1_lo = _mm256_srai_epi32(
+      _mm256_add_epi32(_mm256_madd_epi16(lo, *c1), *rnd), DCT_CONST_BITS);
+  const __m256i p1_hi = _mm256_srai_epi32(
+      _mm256_add_epi32(_mm256_madd_epi16(hi, *c1), *rnd), DCT_CONST_BITS);
+  *out0 = _mm256_packs_epi32(p0_lo, p0_hi);
+  *out1 = _mm256_packs_epi32(p1_lo, p1_hi);
+}
+
+// Performs 1D 8-point FDCT on 8 packed rows in[0..3]:
+// { [r0 | r1], [r7 | r6], [r3 | r2], [r4 | r5] }.
+// Outputs out[0..3] = { [r0 | r4], [r1 | r5], [r2 | r6], [r3 | r7] }.
+static INLINE void fdct8x8_1d_avx2(const __m256i *in, int pass, __m256i *out) {
+  const __m256i k2Cospi16 = _mm256_set1_epi16((int16_t)(2 * cospi_16_64));
+  const __m256i kCos0 =
+      pack_pair2_epi16(cospi_16_64, cospi_16_64, cospi_24_64, cospi_8_64);
+  const __m256i kCos1 =
+      pack_pair2_epi16(cospi_16_64, -cospi_16_64, -cospi_8_64, cospi_24_64);
+  const __m256i kCos2 =
+      pack_pair2_epi16(cospi_28_64, cospi_4_64, cospi_12_64, cospi_20_64);
+  const __m256i kCos3 =
+      pack_pair2_epi16(-cospi_4_64, cospi_28_64, -cospi_20_64, cospi_12_64);
+  const __m256i kRnd = _mm256_set1_epi32(DCT_CONST_ROUNDING);
+
+  __m256i s01 = _mm256_add_epi16(in[0], in[1]);
+  __m256i s32 = _mm256_add_epi16(in[2], in[3]);
+  __m256i s76 = _mm256_sub_epi16(in[0], in[1]);
+  __m256i s45 = _mm256_sub_epi16(in[2], in[3]);
+  __m256i x01, x32, a_e, b_e, y02, y46, t23_arg, t23, s47, sum_o, sub_o;
+  __m256i a_o, b_o, y15, y73;
+
+  if (pass == 0) {
+    s01 = _mm256_slli_epi16(s01, 2);
+    s32 = _mm256_slli_epi16(s32, 2);
+    s76 = _mm256_slli_epi16(s76, 2);
+    s45 = _mm256_slli_epi16(s45, 2);
+  }
+
+  x01 = _mm256_add_epi16(s01, s32);  // [x0 | x1]
+  x32 = _mm256_sub_epi16(s01, s32);  // [x3 | x2]
+  a_e = _mm256_permute2x128_si256(x01, x32, 0x30);
+  b_e = _mm256_permute2x128_si256(x01, x32, 0x21);
+  fdct8_butterfly2_avx2(a_e, b_e, &kCos0, &kCos1, &kRnd, &y02, &y46);
+
+  t23_arg = _mm256_permute2x128_si256(_mm256_sub_epi16(s76, s45),
+                                      _mm256_add_epi16(s76, s45), 0x31);
+  t23 = _mm256_mulhrs_epi16(t23_arg, k2Cospi16);
+  s47 = _mm256_permute2x128_si256(s45, s76, 0x20);
+  sum_o = _mm256_add_epi16(s47, t23);  // [x0 | x3]
+  sub_o = _mm256_sub_epi16(s47, t23);  // [x1 | x2]
+  a_o = _mm256_permute2x128_si256(sum_o, sub_o, 0x20);
+  b_o = _mm256_permute2x128_si256(sum_o, sub_o, 0x31);
+  fdct8_butterfly2_avx2(a_o, b_o, &kCos2, &kCos3, &kRnd, &y15, &y73);
+
+  out[0] = _mm256_permute2x128_si256(y02, y46, 0x20);  // [r0 | r4]
+  out[1] = y15;                                        // [r1 | r5]
+  out[2] = _mm256_permute2x128_si256(y02, y46, 0x31);  // [r2 | r6]
+  out[3] = _mm256_permute2x128_si256(y73, y73, 0x01);  // [r3 | r7]
+}
+
+// Transposes in[0..3] = { [r0|r4], [r1|r5], [r2|r6], [r3|r7] } into
+// 64-bit-paired columns b[0..3] where permute4x64(b[k], 0xD8) =
+// [c_{2k}|c_{2k+1}].
+static INLINE void transpose_8x8_half_avx2(const __m256i *in, __m256i *b) {
+  const __m256i a0 = _mm256_unpacklo_epi16(in[0], in[1]);
+  const __m256i a1 = _mm256_unpackhi_epi16(in[0], in[1]);
+  const __m256i a2 = _mm256_unpacklo_epi16(in[2], in[3]);
+  const __m256i a3 = _mm256_unpackhi_epi16(in[2], in[3]);
+  b[0] = _mm256_unpacklo_epi32(a0, a2);
+  b[1] = _mm256_unpackhi_epi32(a0, a2);
+  b[2] = _mm256_unpacklo_epi32(a1, a3);
+  b[3] = _mm256_unpackhi_epi32(a1, a3);
+}
+
+static INLINE void store_fdct8_pair_avx2(__m256i pair, tran_low_t *out) {
+  const __m256i sign = _mm256_srai_epi16(pair, 15);
+  const __m256i res = _mm256_srai_epi16(_mm256_sub_epi16(pair, sign), 1);
+#if CONFIG_VP9_HIGHBITDEPTH
+  _mm256_storeu_si256((__m256i *)out,
+                      _mm256_cvtepi16_epi32(_mm256_castsi256_si128(res)));
+  _mm256_storeu_si256((__m256i *)(out + 8),
+                      _mm256_cvtepi16_epi32(_mm256_extracti128_si256(res, 1)));
+#else
+  _mm256_storeu_si256((__m256i *)out, res);
+#endif
+}
+
+void vpx_fdct8x8_avx2(const int16_t *input, tran_low_t *output, int stride) {
+  __m256i in[4], p0[4], p1[4], b[4];
+  int i;
+
+  assert(input != NULL && output != NULL);
+
+  in[0] =
+      pack_m128i_avx2(_mm_loadu_si128((const __m128i *)(input + 0 * stride)),
+                      _mm_loadu_si128((const __m128i *)(input + 1 * stride)));
+  in[1] =
+      pack_m128i_avx2(_mm_loadu_si128((const __m128i *)(input + 7 * stride)),
+                      _mm_loadu_si128((const __m128i *)(input + 6 * stride)));
+  in[2] =
+      pack_m128i_avx2(_mm_loadu_si128((const __m128i *)(input + 3 * stride)),
+                      _mm_loadu_si128((const __m128i *)(input + 2 * stride)));
+  in[3] =
+      pack_m128i_avx2(_mm_loadu_si128((const __m128i *)(input + 4 * stride)),
+                      _mm_loadu_si128((const __m128i *)(input + 5 * stride)));
+
+  fdct8x8_1d_avx2(in, 0, p0);
+  transpose_8x8_half_avx2(p0, b);
+
+  in[0] = _mm256_permute4x64_epi64(b[0], 0xD8);  // [c0 | c1]
+  in[1] = _mm256_permute4x64_epi64(b[3], 0x8D);  // [c7 | c6]
+  in[2] = _mm256_permute4x64_epi64(b[1], 0x8D);  // [c3 | c2]
+  in[3] = _mm256_permute4x64_epi64(b[2], 0xD8);  // [c4 | c5]
+
+  fdct8x8_1d_avx2(in, 1, p1);
+  transpose_8x8_half_avx2(p1, b);
+
+  for (i = 0; i < 4; ++i) {
+    store_fdct8_pair_avx2(_mm256_permute4x64_epi64(b[i], 0xD8),
+                          output + i * 16);
+  }
+}
