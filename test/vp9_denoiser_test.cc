@@ -12,18 +12,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <tuple>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "test/acm_random.h"
 #include "test/clear_system_state.h"
 #include "test/register_state_check.h"
 #include "test/util.h"
+#include "vpx_ports/vpx_timer.h"
 
 #include "vpx_scale/yv12config.h"
 #include "vpx/vpx_integer.h"
 #include "vp9/common/vp9_reconinter.h"
 #include "vp9/encoder/vp9_context_tree.h"
 #include "vp9/encoder/vp9_denoiser.h"
+#include "./vp9_rtcd.h"
 #include "vpx_config.h"
 
 using libvpx_test::ACMRandom;
@@ -85,13 +88,15 @@ TEST_P(VP9DenoiserTest, BitexactCheck) {
       mc_avg_block[j] = (temp < 0) ? 0 : ((temp > 255) ? 255 : temp);
     }
 
-    ASM_REGISTER_STATE_CHECK(vp9_denoiser_filter_c(sig_block, 64, mc_avg_block,
-                                                   64, avg_block_c, 64, 0, bs_,
-                                                   motion_magnitude_random));
+    int ret_c, ret_opt;
+    ASM_REGISTER_STATE_CHECK(ret_c = vp9_denoiser_filter_c(
+                                 sig_block, 64, mc_avg_block, 64, avg_block_c,
+                                 64, 0, bs_, motion_magnitude_random));
 
-    ASM_REGISTER_STATE_CHECK(GET_PARAM(0)(sig_block, 64, mc_avg_block, 64,
-                                          avg_block_sse2, 64, 0, bs_,
-                                          motion_magnitude_random));
+    ASM_REGISTER_STATE_CHECK(
+        ret_opt = GET_PARAM(0)(sig_block, 64, mc_avg_block, 64, avg_block_sse2,
+                               64, 0, bs_, motion_magnitude_random));
+    EXPECT_EQ(ret_c, ret_opt);
 
     // Test bitexactness.
     for (int h = 0; h < (4 << b_height_log2_lookup[bs_]); ++h) {
@@ -102,9 +107,119 @@ TEST_P(VP9DenoiserTest, BitexactCheck) {
   }
 }
 
+// Fills sig with random pixels (optionally extreme values) and mc_avg with sig
+// plus a random difference in [lo, hi], clipped to [0, 255].
+static void FillDenoiserBlocks(ACMRandom *rnd, uint8_t *sig, uint8_t *mc_avg,
+                               int lo, int hi, bool extremes) {
+  for (int j = 0; j < kNumPixels; ++j) {
+    sig[j] = extremes ? rnd->Rand8Extremes() : rnd->Rand8();
+    const int temp =
+        sig[j] + lo + static_cast<int>(rnd->RandRange(hi - lo + 1));
+    mc_avg[j] = (temp < 0) ? 0 : ((temp > 255) ? 255 : temp);
+  }
+}
+
+#if HAVE_SSE2
+// Compares against the SSE2 version, including increase_denoising (where the C
+// version is not bit-exact with SSE2) and difference distributions that
+// exercise the weak filter pass and both return values.
+TEST_P(VP9DenoiserTest, MatchesSse2) {
+  if (GET_PARAM(0) == &vp9_denoiser_filter_c) {
+    GTEST_SKIP()
+        << "C is not bit-exact with SSE2 when increase_denoising is set";
+  }
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  // Ranges of mc_avg - sig. Biased ranges push the accumulated difference over
+  // the strong filter threshold.
+  static const int kDiffRanges[][2] = { { -19, 19 }, { 0, 3 },  { 0, 6 },
+                                        { 0, 19 },   { -5, 0 }, { -19, -2 },
+                                        { 2, 40 },   { -3, 3 } };
+  const int count_test_block = 400;
+  DECLARE_ALIGNED(16, uint8_t, sig_block[kNumPixels]);
+  DECLARE_ALIGNED(16, uint8_t, mc_avg_block[kNumPixels]);
+  DECLARE_ALIGNED(16, uint8_t, avg_block_ref[kNumPixels]);
+  DECLARE_ALIGNED(16, uint8_t, avg_block_opt[kNumPixels]);
+  int num_returns[2] = { 0, 0 };
+
+  for (const auto &range : kDiffRanges) {
+    for (int increase_denoising = 0; increase_denoising < 2;
+         ++increase_denoising) {
+      for (int i = 0; i < count_test_block; ++i) {
+        const int motion_magnitude =
+            rnd.Rand8() % static_cast<int>(MOTION_MAGNITUDE_THRESHOLD * 1.2);
+        FillDenoiserBlocks(&rnd, sig_block, mc_avg_block, range[0], range[1],
+                           (i & 3) == 0);
+        // The output buffers start with the same (random) contents.
+        for (int j = 0; j < kNumPixels; ++j) {
+          avg_block_ref[j] = avg_block_opt[j] = rnd.Rand8();
+        }
+        const int ret_ref = vp9_denoiser_filter_sse2(
+            sig_block, 64, mc_avg_block, 64, avg_block_ref, 64,
+            increase_denoising, bs_, motion_magnitude);
+        int ret_opt;
+        ASM_REGISTER_STATE_CHECK(
+            ret_opt =
+                GET_PARAM(0)(sig_block, 64, mc_avg_block, 64, avg_block_opt, 64,
+                             increase_denoising, bs_, motion_magnitude));
+        ASSERT_EQ(ret_ref, ret_opt)
+            << "range [" << range[0] << ", " << range[1]
+            << "] increase_denoising " << increase_denoising;
+        ASSERT_EQ(0, memcmp(avg_block_ref, avg_block_opt, kNumPixels))
+            << "range [" << range[0] << ", " << range[1]
+            << "] increase_denoising " << increase_denoising;
+        ++num_returns[ret_ref == FILTER_BLOCK];
+      }
+    }
+  }
+  // Both outcomes must have been exercised.
+  EXPECT_GT(num_returns[0], 0);
+  EXPECT_GT(num_returns[1], 0);
+}
+#endif  // HAVE_SSE2
+
+TEST_P(VP9DenoiserTest, DISABLED_Speed) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int kNumIterations = 200000;
+  DECLARE_ALIGNED(16, uint8_t, sig_block[kNumPixels]);
+  DECLARE_ALIGNED(16, uint8_t, mc_avg_block[kNumPixels]);
+  DECLARE_ALIGNED(16, uint8_t, avg_block[kNumPixels]);
+  const Vp9DenoiserFilterFunc func = GET_PARAM(0);
+  // Typical (unbiased) differences, and biased differences that also run the
+  // weak filter pass.
+  static const int kDiffRanges[][2] = { { -19, 19 }, { 0, 6 } };
+
+  for (const auto &range : kDiffRanges) {
+    FillDenoiserBlocks(&rnd, sig_block, mc_avg_block, range[0], range[1],
+                       false);
+    int ret = 0;
+    vpx_usec_timer timer;
+    vpx_usec_timer_start(&timer);
+    for (int i = 0; i < kNumIterations; ++i) {
+      ret += func(sig_block, 64, mc_avg_block, 64, avg_block, 64, 0, bs_, 10);
+    }
+    vpx_usec_timer_mark(&timer);
+    const int elapsed_time = static_cast<int>(vpx_usec_timer_elapsed(&timer));
+    printf("bs %2d diff [%3d, %3d]: %6d us (filtered %d/%d)\n", bs_, range[0],
+           range[1], elapsed_time, ret, kNumIterations);
+  }
+}
+
 using std::make_tuple;
 
 // Test for all block size.
+INSTANTIATE_TEST_SUITE_P(
+    C, VP9DenoiserTest,
+    ::testing::Values(make_tuple(&vp9_denoiser_filter_c, BLOCK_8X8),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_8X16),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_16X8),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_16X16),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_16X32),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_32X16),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_32X32),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_32X64),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_64X32),
+                      make_tuple(&vp9_denoiser_filter_c, BLOCK_64X64)));
+
 #if HAVE_SSE2
 INSTANTIATE_TEST_SUITE_P(
     SSE2, VP9DenoiserTest,
@@ -119,6 +234,63 @@ INSTANTIATE_TEST_SUITE_P(
                       make_tuple(&vp9_denoiser_filter_sse2, BLOCK_64X32),
                       make_tuple(&vp9_denoiser_filter_sse2, BLOCK_64X64)));
 #endif  // HAVE_SSE2
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, VP9DenoiserTest,
+    ::testing::Values(make_tuple(&vp9_denoiser_filter_avx2, BLOCK_8X8),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_8X16),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_16X8),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_16X16),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_16X32),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_32X16),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_32X32),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_32X64),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_64X32),
+                      make_tuple(&vp9_denoiser_filter_avx2, BLOCK_64X64)));
+
+using VP9DenoiserTightTest = ::testing::TestWithParam<BLOCK_SIZE>;
+
+TEST_P(VP9DenoiserTightTest, TightBuffers) {
+  const BLOCK_SIZE bs = GetParam();
+  const int b_width = 4 << b_width_log2_lookup[bs];
+  const int b_height = 4 << b_height_log2_lookup[bs];
+  const int buf_size = b_width * b_height;
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  std::vector<uint8_t> sig(buf_size);
+  std::vector<uint8_t> mc_avg(buf_size);
+  std::vector<uint8_t> avg_opt(buf_size);
+  std::vector<uint8_t> avg_ref(buf_size);
+  static const int kDiffRanges[][2] = { { -19, 19 }, { 0, 6 }, { 2, 40 } };
+
+  for (const auto &range : kDiffRanges) {
+    for (int i = 0; i < buf_size; ++i) {
+      sig[i] = rnd.Rand8();
+      const int temp = sig[i] + range[0] +
+                       static_cast<int>(rnd.RandRange(range[1] - range[0] + 1));
+      mc_avg[i] =
+          static_cast<uint8_t>((temp < 0) ? 0 : ((temp > 255) ? 255 : temp));
+      avg_opt[i] = avg_ref[i] = rnd.Rand8();
+    }
+    const int ret_ref =
+        vp9_denoiser_filter_sse2(sig.data(), b_width, mc_avg.data(), b_width,
+                                 avg_ref.data(), b_width, 0, bs, 10);
+    int ret_opt;
+    ASM_REGISTER_STATE_CHECK(ret_opt = vp9_denoiser_filter_avx2(
+                                 sig.data(), b_width, mc_avg.data(), b_width,
+                                 avg_opt.data(), b_width, 0, bs, 10));
+    ASSERT_EQ(ret_ref, ret_opt);
+    ASSERT_EQ(avg_ref, avg_opt);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(AVX2_Tight, VP9DenoiserTightTest,
+                         ::testing::Values(BLOCK_8X8, BLOCK_8X16, BLOCK_16X8,
+                                           BLOCK_16X16, BLOCK_16X32,
+                                           BLOCK_32X16, BLOCK_32X32,
+                                           BLOCK_32X64, BLOCK_64X32,
+                                           BLOCK_64X64));
+#endif  // HAVE_AVX2
 
 #if HAVE_NEON
 INSTANTIATE_TEST_SUITE_P(
