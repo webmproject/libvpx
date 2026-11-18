@@ -2003,7 +2003,7 @@ INSTANTIATE_TEST_SUITE_P(AVX2, ConvolveTest,
 TEST(AVX2_ConvolveTest, UnalignedDstAndSmallHorizHeights) {
   ::libvpx_test::ACMRandom prng(::libvpx_test::ACMRandom::DeterministicSeed());
   constexpr int src_stride = 131, dst_stride = 67;
-  constexpr size_t kSrcSize = 32 * src_stride, kDstSize = 16 * dst_stride;
+  constexpr size_t kSrcSize = 48 * src_stride, kDstSize = 32 * dst_stride;
   std::vector<uint8_t> src_buf(kSrcSize), dst_init_buf(kDstSize),
       ref_buf(kDstSize), avx2_buf(kDstSize);
   for (size_t i = 0; i < kSrcSize; ++i) {
@@ -2018,24 +2018,22 @@ TEST(AVX2_ConvolveTest, UnalignedDstAndSmallHorizHeights) {
     ConvolveFunc avx2;
     int fx;
     int fy;
-    int even_h_only;
   } kOps[] = {
-    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 1, 0, 0 },
-    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 8, 0, 0 },
-    { vpx_convolve8_avg_horiz_c, vpx_convolve8_avg_horiz_avx2, 7, 0, 0 },
-    { vpx_convolve8_vert_c, vpx_convolve8_vert_avx2, 0, 3, 1 },
-    { vpx_convolve8_avg_vert_c, vpx_convolve8_avg_vert_avx2, 0, 3, 1 },
-    { vpx_convolve8_c, vpx_convolve8_avx2, 5, 3, 1 },
-    { vpx_convolve8_avg_c, vpx_convolve8_avg_avx2, 5, 3, 1 },
+    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 1, 0 },
+    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 8, 0 },
+    { vpx_convolve8_avg_horiz_c, vpx_convolve8_avg_horiz_avx2, 7, 0 },
+    { vpx_convolve8_vert_c, vpx_convolve8_vert_avx2, 0, 3 },
+    { vpx_convolve8_avg_vert_c, vpx_convolve8_avg_vert_avx2, 0, 3 },
+    { vpx_convolve8_c, vpx_convolve8_avx2, 5, 3 },
+    { vpx_convolve8_avg_c, vpx_convolve8_avg_avx2, 5, 3 },
   };
 
   for (int w : { 4, 8, 16, 32, 64 }) {
-    for (int h : { 1, 2, 3, 4, 5, 6, 8 }) {
+    for (int h : { 1, 2, 3, 4, 5, 6, 8, 15 }) {
       for (int bank = 0; bank < kNumFilterBanks; ++bank) {
         const InterpKernel *filters =
             vp9_filter_kernels[static_cast<INTERP_FILTER>(bank)];
         for (size_t op = 0; op < sizeof(kOps) / sizeof(kOps[0]); ++op) {
-          if (kOps[op].even_h_only && (h & 1)) continue;
           memcpy(ref_buf.data(), dst_init_buf.data(), kDstSize);
           memcpy(avx2_buf.data(), dst_init_buf.data(), kDstSize);
           kOps[op].ref(src, src_stride, ref_buf.data() + 4 * dst_stride + 1,
@@ -2046,6 +2044,43 @@ TEST(AVX2_ConvolveTest, UnalignedDstAndSmallHorizHeights) {
               filters, kOps[op].fx, 16, kOps[op].fy, 16, w, h));
           EXPECT_EQ(0, memcmp(ref_buf.data(), avx2_buf.data(), kDstSize))
               << "op=" << op << " bank=" << bank << " w=" << w << " h=" << h;
+        }
+      }
+    }
+  }
+
+  // Tightly-sized vertical buffers to catch horizontal or vertical overreads.
+  const struct {
+    ConvolveFunc ref;
+    ConvolveFunc avx2;
+  } kVertOps[] = {
+    { vpx_convolve8_vert_c, vpx_convolve8_vert_avx2 },
+    { vpx_convolve8_avg_vert_c, vpx_convolve8_avg_vert_avx2 },
+  };
+  for (int w : { 4, 8, 16, 32, 64 }) {
+    for (int h : { 1, 2, 3, 5, 15 }) {
+      const int tap_pad = 3;
+      std::vector<uint8_t> tight_src((h + 2 * tap_pad + 1) * w);
+      for (size_t i = 0; i < tight_src.size(); ++i) {
+        tight_src[i] = prng.Rand8Extremes();
+      }
+      std::vector<uint8_t> tight_ref(w * h);
+      std::vector<uint8_t> tight_avx2(w * h);
+      for (int bank : { 0, 3, 4 }) {
+        const InterpKernel *filters =
+            vp9_filter_kernels[static_cast<INTERP_FILTER>(bank)];
+        for (size_t op = 0; op < sizeof(kVertOps) / sizeof(kVertOps[0]); ++op) {
+          for (int i = 0; i < w * h; ++i) {
+            tight_ref[i] = tight_avx2[i] = prng.Rand8Extremes();
+          }
+          kVertOps[op].ref(tight_src.data() + tap_pad * w, w, tight_ref.data(),
+                           w, filters, 0, 16, 3, 16, w, h);
+          ASM_REGISTER_STATE_CHECK(kVertOps[op].avx2(
+              tight_src.data() + tap_pad * w, w, tight_avx2.data(), w, filters,
+              0, 16, 3, 16, w, h));
+          EXPECT_EQ(tight_ref, tight_avx2)
+              << "tight op=" << op << " bank=" << bank << " w=" << w
+              << " h=" << h;
         }
       }
     }
