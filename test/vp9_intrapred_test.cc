@@ -9,6 +9,7 @@
  */
 
 #include <string>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -246,6 +247,96 @@ INSTANTIATE_TEST_SUITE_P(
                       IntraPredParam(&vpx_d207_predictor_32x32_ssse3,
                                      &vpx_d207_predictor_32x32_c, 32, 8)));
 #endif  // HAVE_SSSE3 && HAVE_X86_ASM
+
+#if HAVE_SSSE3
+INSTANTIATE_TEST_SUITE_P(
+    SSSE3_Intrin, VP9IntraPredTest,
+    ::testing::Values(IntraPredParam(&vpx_d117_predictor_4x4_ssse3,
+                                     &vpx_d117_predictor_4x4_c, 4, 8),
+                      IntraPredParam(&vpx_d117_predictor_8x8_ssse3,
+                                     &vpx_d117_predictor_8x8_c, 8, 8),
+                      IntraPredParam(&vpx_d117_predictor_16x16_ssse3,
+                                     &vpx_d117_predictor_16x16_c, 16, 8),
+                      IntraPredParam(&vpx_d117_predictor_32x32_ssse3,
+                                     &vpx_d117_predictor_32x32_c, 32, 8),
+                      IntraPredParam(&vpx_d135_predictor_4x4_ssse3,
+                                     &vpx_d135_predictor_4x4_c, 4, 8),
+                      IntraPredParam(&vpx_d135_predictor_8x8_ssse3,
+                                     &vpx_d135_predictor_8x8_c, 8, 8),
+                      IntraPredParam(&vpx_d135_predictor_16x16_ssse3,
+                                     &vpx_d135_predictor_16x16_c, 16, 8),
+                      IntraPredParam(&vpx_d135_predictor_32x32_ssse3,
+                                     &vpx_d135_predictor_32x32_c, 32, 8)));
+#endif  // HAVE_SSSE3
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, VP9IntraPredTest,
+    ::testing::Values(IntraPredParam(&vpx_tm_predictor_16x16_avx2,
+                                     &vpx_tm_predictor_16x16_c, 16, 8),
+                      IntraPredParam(&vpx_tm_predictor_32x32_avx2,
+                                     &vpx_tm_predictor_32x32_c, 32, 8)));
+#endif  // HAVE_AVX2
+
+#if HAVE_SSSE3 || HAVE_AVX2
+using VP9IntraPredTightTest = IntraPredTest<uint8_t, IntraPredParam>;
+
+TEST_P(VP9IntraPredTightTest, TightBuffers) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int bs = params_.block_size;
+  std::vector<uint8_t> left(bs);
+  std::vector<uint8_t> above(1 + bs);
+  std::vector<uint8_t> dst((bs - 1) * stride_ + bs, 0xA5);
+  std::vector<uint8_t> ref_dst((bs - 1) * stride_ + bs, 0xA5);
+  above_row_ = above.data() + 1;
+  left_col_ = left.data();
+  dst_ = dst.data();
+  ref_dst_ = ref_dst.data();
+  int error_count = 0;
+  for (int i = 0; i < 100; ++i) {
+    for (int x = -1; x < bs; ++x) {
+      above_row_[x] = i == 0 ? mask_ : (rnd.Rand16() & mask_);
+    }
+    for (int y = 0; y < bs; ++y) {
+      left_col_[y] = i == 0 ? mask_ : (rnd.Rand16() & mask_);
+    }
+    Predict();
+    CheckPrediction(i, &error_count);
+  }
+  ASSERT_EQ(0, error_count);
+  EXPECT_EQ(ref_dst, dst);
+}
+#endif  // HAVE_SSSE3 || HAVE_AVX2
+
+#if HAVE_SSSE3
+INSTANTIATE_TEST_SUITE_P(
+    SSSE3_Tight, VP9IntraPredTightTest,
+    ::testing::Values(IntraPredParam(&vpx_d117_predictor_4x4_ssse3,
+                                     &vpx_d117_predictor_4x4_c, 4, 8),
+                      IntraPredParam(&vpx_d117_predictor_8x8_ssse3,
+                                     &vpx_d117_predictor_8x8_c, 8, 8),
+                      IntraPredParam(&vpx_d117_predictor_16x16_ssse3,
+                                     &vpx_d117_predictor_16x16_c, 16, 8),
+                      IntraPredParam(&vpx_d117_predictor_32x32_ssse3,
+                                     &vpx_d117_predictor_32x32_c, 32, 8),
+                      IntraPredParam(&vpx_d135_predictor_4x4_ssse3,
+                                     &vpx_d135_predictor_4x4_c, 4, 8),
+                      IntraPredParam(&vpx_d135_predictor_8x8_ssse3,
+                                     &vpx_d135_predictor_8x8_c, 8, 8),
+                      IntraPredParam(&vpx_d135_predictor_16x16_ssse3,
+                                     &vpx_d135_predictor_16x16_c, 16, 8),
+                      IntraPredParam(&vpx_d135_predictor_32x32_ssse3,
+                                     &vpx_d135_predictor_32x32_c, 32, 8)));
+#endif  // HAVE_SSSE3
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(
+    AVX2_Tight, VP9IntraPredTightTest,
+    ::testing::Values(IntraPredParam(&vpx_tm_predictor_16x16_avx2,
+                                     &vpx_tm_predictor_16x16_c, 16, 8),
+                      IntraPredParam(&vpx_tm_predictor_32x32_avx2,
+                                     &vpx_tm_predictor_32x32_c, 32, 8)));
+#endif  // HAVE_AVX2
 
 #if HAVE_NEON
 INSTANTIATE_TEST_SUITE_P(

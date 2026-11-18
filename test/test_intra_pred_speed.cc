@@ -252,6 +252,34 @@ INTRA_PRED_TEST(SSSE3, TestIntraPred32, nullptr, nullptr, nullptr, nullptr,
                 nullptr)
 #endif  // HAVE_SSSE3 && HAVE_X86_ASM
 
+#if HAVE_SSSE3
+INTRA_PRED_TEST(SSSE3_Intrin, TestIntraPred4, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr,
+                vpx_d135_predictor_4x4_ssse3, vpx_d117_predictor_4x4_ssse3,
+                nullptr, nullptr, nullptr, nullptr)
+INTRA_PRED_TEST(SSSE3_Intrin, TestIntraPred8, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr,
+                vpx_d135_predictor_8x8_ssse3, vpx_d117_predictor_8x8_ssse3,
+                nullptr, nullptr, nullptr, nullptr)
+INTRA_PRED_TEST(SSSE3_Intrin, TestIntraPred16, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr,
+                vpx_d135_predictor_16x16_ssse3, vpx_d117_predictor_16x16_ssse3,
+                nullptr, nullptr, nullptr, nullptr)
+INTRA_PRED_TEST(SSSE3_Intrin, TestIntraPred32, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr,
+                vpx_d135_predictor_32x32_ssse3, vpx_d117_predictor_32x32_ssse3,
+                nullptr, nullptr, nullptr, nullptr)
+#endif  // HAVE_SSSE3
+
+#if HAVE_AVX2
+INTRA_PRED_TEST(AVX2, TestIntraPred16, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, vpx_tm_predictor_16x16_avx2)
+INTRA_PRED_TEST(AVX2, TestIntraPred32, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, vpx_tm_predictor_32x32_avx2)
+#endif  // HAVE_AVX2
+
 #if HAVE_DSPR2
 INTRA_PRED_TEST(DSPR2, TestIntraPred4, vpx_dc_predictor_4x4_dspr2, nullptr,
                 nullptr, nullptr, nullptr, vpx_h_predictor_4x4_dspr2, nullptr,
