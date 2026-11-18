@@ -29,11 +29,8 @@
     if (counts) ++coef_counts[band][ctx][token]; \
   } while (0)
 
-static INLINE int read_bool(vpx_reader *r, int prob, BD_VALUE *value,
-                            int *count, unsigned int *range) {
-  const unsigned int split = (*range * prob + (256 - prob)) >> CHAR_BIT;
-  const BD_VALUE bigsplit = (BD_VALUE)split << (BD_VALUE_SIZE - CHAR_BIT);
 #if CONFIG_BITSTREAM_DEBUG
+static void check_bitstream_debug(int bit, int prob) {
   const int queue_r = bitstream_queue_get_read();
   const int frame_idx = bitstream_queue_get_frame_read();
   int ref_result, ref_prob;
@@ -46,8 +43,18 @@ static INLINE int read_bool(vpx_reader *r, int prob, BD_VALUE *value,
 
     assert(0);
   }
-#endif
+  if (bit != ref_result) {
+    fprintf(stderr,
+            "\n *** [bit] result error, frame_idx_r %d bit %d ref_result %d "
+            "queue_r %d\n",
+            frame_idx, bit, ref_result, queue_r);
 
+    assert(0);
+  }
+}
+#endif  // CONFIG_BITSTREAM_DEBUG
+
+static INLINE void fill_if_needed(vpx_reader *r, BD_VALUE *value, int *count) {
   if (*count < 0) {
     r->value = *value;
     r->count = *count;
@@ -55,53 +62,39 @@ static INLINE int read_bool(vpx_reader *r, int prob, BD_VALUE *value,
     *value = r->value;
     *count = r->count;
   }
+}
 
-  if (*value >= bigsplit) {
+static INLINE void renormalize(BD_VALUE *value, int *count,
+                               unsigned int *range) {
+  const int shift = vpx_reader_norm(*range);
+  *range <<= shift;
+  *value <<= shift;
+  *count -= shift;
+}
+
+// Decodes one bool. Computing |bit| first and renormalizing on a single shared
+// path (instead of duplicating it in both arms) lets the compiler select the
+// new range/value with conditional moves, avoiding many branch mispredictions.
+static INLINE int read_bool(vpx_reader *r, int prob, BD_VALUE *value,
+                            int *count, unsigned int *range) {
+  const unsigned int split = (*range * prob + (256 - prob)) >> CHAR_BIT;
+  const BD_VALUE bigsplit = (BD_VALUE)split << (BD_VALUE_SIZE - CHAR_BIT);
+  int bit;
+
+  fill_if_needed(r, value, count);
+
+  bit = *value >= bigsplit;
+  if (bit) {
     *range = *range - split;
     *value = *value - bigsplit;
-    {
-      const int shift = vpx_norm[*range];
-      *range <<= shift;
-      *value <<= shift;
-      *count -= shift;
-    }
+  } else {
+    *range = split;
+  }
+  renormalize(value, count, range);
 #if CONFIG_BITSTREAM_DEBUG
-    {
-      const int bit = 1;
-      if (bit != ref_result) {
-        fprintf(
-            stderr,
-            "\n *** [bit] result error, frame_idx_r %d bit %d ref_result %d "
-            "queue_r %d\n",
-            frame_idx, bit, ref_result, queue_r);
-
-        assert(0);
-      }
-    }
+  check_bitstream_debug(bit, prob);
 #endif
-    return 1;
-  }
-  *range = split;
-  {
-    const int shift = vpx_norm[*range];
-    *range <<= shift;
-    *value <<= shift;
-    *count -= shift;
-  }
-#if CONFIG_BITSTREAM_DEBUG
-  {
-    const int bit = 0;
-    if (bit != ref_result) {
-      fprintf(stderr,
-              "\n *** [bit] result error, frame_idx_r %d bit %d ref_result %d "
-              "queue_r %d\n",
-              frame_idx, bit, ref_result, queue_r);
-
-      assert(0);
-    }
-  }
-#endif
-  return 0;
+  return bit;
 }
 
 static INLINE int read_coeff(vpx_reader *r, const vpx_prob *probs, int n,
@@ -243,10 +236,11 @@ static int decode_coefs(const MACROBLOCKD *xd, PLANE_TYPE type,
         check_range(read_bool(r, 128, &value, &count, &range) ? -v : v);
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 #else
-    if (read_bool(r, 128, &value, &count, &range)) {
-      dqcoeff[scan[c]] = (tran_low_t)-v;
-    } else {
-      dqcoeff[scan[c]] = (tran_low_t)v;
+    {
+      // The sign is equiprobable, so negate arithmetically rather than with a
+      // branch that would be mispredicted about half of the time.
+      const int sign = read_bool(r, 128, &value, &count, &range);
+      dqcoeff[scan[c]] = (tran_low_t)((v ^ -sign) + sign);
     }
 #endif  // CONFIG_COEFFICIENT_RANGE_CHECKING
     ++c;

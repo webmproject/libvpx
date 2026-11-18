@@ -11,6 +11,7 @@
 #ifndef VPX_VPX_DSP_BITREADER_H_
 #define VPX_VPX_DSP_BITREADER_H_
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <limits.h>
@@ -56,6 +57,21 @@ void vpx_reader_fill(vpx_reader *r);
 
 const uint8_t *vpx_reader_find_end(vpx_reader *r);
 
+// Returns the number of left shifts needed to renormalize |range| so that its
+// most significant bit is bit 7, i.e. vpx_norm[range]. |range| must be in
+// [1, 255]; the bool decoder guarantees this because split >= 1 and
+// split < range whenever range >= 128.
+static INLINE int vpx_reader_norm(unsigned int range) {
+  assert(range > 0 && range < 256);
+#if defined(__GNUC__) && \
+    ((__GNUC__ == 3 && __GNUC_MINOR__ >= 4) || __GNUC__ >= 4)
+  // A count-leading-zeros instruction avoids the dependent table load.
+  return __builtin_clz(range) - (int)(sizeof(unsigned int) * CHAR_BIT - 8);
+#else
+  return vpx_norm[range];
+#endif
+}
+
 static INLINE int vpx_reader_has_error(vpx_reader *r) {
   // Check if we have reached the end of the buffer.
   //
@@ -98,7 +114,7 @@ static INLINE int vpx_read(vpx_reader *r, int prob) {
   }
 
   {
-    const unsigned char shift = vpx_norm[(unsigned char)range];
+    const int shift = vpx_reader_norm(range);
     range <<= shift;
     value <<= shift;
     count -= shift;

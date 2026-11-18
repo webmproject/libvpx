@@ -111,3 +111,12 @@ TEST(VP9, TestBitIOBufferSize2) {
   vpx_start_encode(&bw, bw_buffer, sizeof(bw_buffer));
   GTEST_ASSERT_EQ(vpx_stop_encode(&bw), 0);
 }
+
+// vpx_reader_norm() may use a count-leading-zeros instruction instead of the
+// vpx_norm table; both must agree over the full valid range domain.
+TEST(VP9, TestBitIOReaderNormMatchesTable) {
+  for (unsigned int range = 1; range < 256; ++range) {
+    GTEST_ASSERT_EQ(vpx_reader_norm(range), vpx_norm[range])
+        << "range: " << range;
+  }
+}
