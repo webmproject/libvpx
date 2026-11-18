@@ -153,6 +153,7 @@ TEST_P(ScaleTest, ScaleFrameSubsampling) {
     int ss_y;
   };
   static const Subsampling kSubsamplings[] = {
+    { 1, 1 },  // 4:2:0
     { 1, 0 },  // 4:2:2
     { 0, 1 },  // 4:4:0
     { 0, 0 },  // 4:4:4
@@ -164,6 +165,7 @@ TEST_P(ScaleTest, ScaleFrameSubsampling) {
     { 128, 96, 100, 80 },  // generic C path
     { 128, 96, 64, 48 },   // 2:1
     { 128, 96, 32, 24 },   // 4:1
+    { 272, 96, 68, 24 },   // 4:1 wide (dst_w > 32, exercises loop + 16-px tail)
     { 128, 96, 96, 72 },   // 4:3
     { 64, 48, 128, 96 },   // 1:2
   };
@@ -337,8 +339,11 @@ TEST_P(ScaleTest, DISABLED_Speed) {
   static const int kScaleFactors[] = { 1, 2, 3, 4 };
   const int src_width = 1280;
   const int src_height = 720;
+  // Phase 0 (decimation), 1 (general 8-tap / bilinear) and 8 (the SVC
+  // default averaging filter).
+  static const int kPhaseScalers[] = { 0, 1, 8 };
   for (INTERP_FILTER filter_type = 2; filter_type < 4; ++filter_type) {
-    for (int phase_scaler = 0; phase_scaler < 2; ++phase_scaler) {
+    for (const int phase_scaler : kPhaseScalers) {
       for (int sf_up_idx = 0; sf_up_idx < kNumScaleFactorsToTest; ++sf_up_idx) {
         const int sf_up = kScaleFactors[sf_up_idx];
         for (int sf_down_idx = 0; sf_down_idx < kNumScaleFactorsToTest;
@@ -366,14 +371,14 @@ TEST_P(ScaleTest, DISABLED_Speed) {
           libvpx_test::ClearSystemState();
           vpx_usec_timer_mark(&timer);
           const int elapsed_time =
-              static_cast<int>(vpx_usec_timer_elapsed(&timer) / 1000);
+              static_cast<int>(vpx_usec_timer_elapsed(&timer));
           CompareImages(dst_img_);
           DeallocScaleImages();
 
           printf(
               "filter_type = %d, phase_scaler = %d, src_width = %4d, "
               "src_height = %4d, dst_width = %4d, dst_height = %4d, "
-              "scale factor = %d:%d, scale time: %5d ms\n",
+              "scale factor = %d:%d, scale time: %8d us\n",
               filter_type, phase_scaler, src_width, src_height, dst_width,
               dst_height, sf_down, sf_up, elapsed_time);
         }
@@ -389,6 +394,11 @@ INSTANTIATE_TEST_SUITE_P(C, ScaleTest,
 INSTANTIATE_TEST_SUITE_P(SSSE3, ScaleTest,
                          ::testing::Values(vp9_scale_and_extend_frame_ssse3));
 #endif  // HAVE_SSSE3
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(AVX2, ScaleTest,
+                         ::testing::Values(vp9_scale_and_extend_frame_avx2));
+#endif  // HAVE_AVX2
 
 #if HAVE_NEON
 INSTANTIATE_TEST_SUITE_P(NEON, ScaleTest,
