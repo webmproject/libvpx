@@ -356,6 +356,72 @@ static const int16_t band_counts[TX_SIZES][8] = {
   { 1, 2, 3, 4, 11, 256 - 21, 0 },
   { 1, 2, 3, 4, 11, 1024 - 21, 0 },
 };
+
+// Fast (use_fast_coef_costing) token rate of a 16x16 or 32x32 block with
+// eob > 0, equal to the per-coefficient loop in cost_coeffs(). In fast costing
+// the context of a token is approximated by whether the previous token is a
+// zero, so a zero coefficient following a zero coefficient costs the per band
+// constant token_costs[band][1][1][ZERO_TOKEN] and only the nonzero
+// coefficients need to be visited individually.
+static int cost_coeffs_fast_sparse(
+    const tran_low_t *qcoeff, int eob, TX_SIZE tx_size, int pt,
+    const int16_t *scan,
+    uint16_t (*const token_costs)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE],
+    const uint16_t *cat6_high_cost) {
+#ifdef __clang_analyzer__
+  int16_t nz_list[MAX_SCAN_VALUE + 1] = { 0 };
+#else
+  int16_t nz_list[MAX_SCAN_VALUE + 1];
+#endif
+  const uint8_t *const band_translate = get_band_translate(tx_size);
+  const int default_eob = 16 << (tx_size << 1);
+  const int64_t zero_value_cost = vp9_dct_cat_lt_10_value_cost[0];
+  const int64_t zero_cost_band5 = token_costs[5][1][1][ZERO_TOKEN];
+  const int n_nz =
+      vp9_collect_nonzero_coeffs(qcoeff, scan, NULL, tx_size, eob, nz_list);
+  int64_t cost = 0;
+  int i = 0, k;
+  int prev_zero = 0;
+
+  assert(tx_size >= TX_16X16);
+  assert(eob > 0 && eob <= default_eob);
+  for (k = 0; k <= n_nz; k++) {
+    // The last run of zero coefficients (if any) ends at the EOB.
+    const int i_nz = (k < n_nz) ? nz_list[k] : eob;
+    if (i < i_nz) {
+      // The first zero coefficient of a run is the DC one or follows a
+      // nonzero coefficient.
+      const int lim = VPXMIN(i_nz, VP9_LAST_BAND_START);
+      int c;
+      cost += zero_value_cost * (i_nz - i);
+      cost += (i == 0) ? token_costs[0][0][pt][ZERO_TOKEN]
+                       : token_costs[band_translate[i]][0][0][ZERO_TOKEN];
+      for (c = i + 1; c < lim; c++) {
+        cost += token_costs[band_translate[c]][1][1][ZERO_TOKEN];
+      }
+      if (c < i_nz) cost += zero_cost_band5 * (i_nz - c);
+      i = i_nz;
+      prev_zero = 1;
+    }
+    if (k == n_nz) break;
+    {
+      int16_t tok;
+      cost += vp9_get_token_cost(qcoeff[scan[i]], &tok, cat6_high_cost);
+      cost += (i == 0)
+                  ? token_costs[0][0][pt][tok]
+                  : token_costs[band_translate[i]][prev_zero][prev_zero][tok];
+      prev_zero = 0;
+      i++;
+    }
+  }
+
+  // eob token
+  if (eob < default_eob) {
+    cost += token_costs[band_translate[eob]][0][prev_zero][EOB_TOKEN];
+  }
+  return (int)cost;
+}
+
 static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
                        int pt, const int16_t *scan, const int16_t *nb,
                        int use_fast_coef_costing) {
@@ -395,7 +461,10 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
     // single eob token
     cost = token_costs[0][0][pt][EOB_TOKEN];
   } else {
-    if (use_fast_coef_costing) {
+    if (use_fast_coef_costing && tx_size >= TX_16X16) {
+      cost = cost_coeffs_fast_sparse(qcoeff, eob, tx_size, pt, scan,
+                                     token_costs, cat6_high_cost);
+    } else if (use_fast_coef_costing) {
       int band_left = *band_count++;
       int c;
 

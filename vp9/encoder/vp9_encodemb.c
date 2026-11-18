@@ -9,6 +9,7 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "./vp9_rtcd.h"
 #include "./vpx_config.h"
@@ -67,51 +68,97 @@ static const int plane_rd_mult[REF_TYPES][PLANE_TYPES] = {
 #define RIGHT_SHIFT_POSSIBLY_NEGATIVE(num, shift) \
   (((num) >= 0) ? (num) >> (shift) : -((-(num)) >> (shift)))
 
-// Kept out-of-line so ThinLTO/FDO does not inline the 1 KiB token_cache frame
-// and trellis loop into block_rd_txfm() and all switch arms of
-// vp9_encode_block_intra(), where most blocks have eob == 0 or skip trellis
-// RDO.
-VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
-                                        TX_SIZE tx_size, int ctx, int *rate) {
+// Same as vp9_get_token_cost(), but with the value token/cost tables passed in
+// so that they can be kept in registers across stores to qcoeff/dqcoeff
+// (which may otherwise alias the global table pointers).
+static INLINE int get_token_cost_local(int v, int16_t *token,
+                                       const TOKENVALUE *value_tokens,
+                                       const int *value_cost,
+                                       const uint16_t *cat6_high_table) {
+  if (v >= CAT6_MIN_VAL || v <= -CAT6_MIN_VAL) {
+    const EXTRABIT extrabits = abs(v) - CAT6_MIN_VAL;
+    *token = CATEGORY6_TOKEN;
+    return vp9_cat6_low_cost[extrabits & 0xff] +
+           cat6_high_table[extrabits >> 8];
+  }
+  *token = value_tokens[v].token;
+  return value_cost[v];
+}
+
+static INLINE int get_token_local(int v, const TOKENVALUE *value_tokens) {
+  if (v >= CAT6_MIN_VAL || v <= -CAT6_MIN_VAL) return CATEGORY6_TOKEN;
+  return value_tokens[v].token;
+}
+
+// Trellis RDO body shared by the 8-bit and high bitdepth paths. 'bd_shift' is
+// (bit_depth - 8) for high bitdepth buffers and the constant 0 otherwise, so
+// that the 8-bit instantiation drops all of the bitdepth rescaling (a right
+// shift by 0 is the identity for RIGHT_SHIFT_POSSIBLY_NEGATIVE()). 'large' is
+// the constant (tx_size >= TX_16X16), so that the bulk zero run accounting
+// code is only present in the instantiations for the larger transforms.
+//
+// Most of the coefficients up to the EOB are zero (e.g. ~89% for 32x32 and
+// ~85% for 16x16 transforms at --cpu-used=1), and a zero coefficient is never
+// searched: it only adds its token rate to accu_rate. This implementation
+// therefore only visits the nonzero coefficients, whose scan positions are
+// collected up front with a branch-free pass, and accounts for the runs of
+// zero coefficients in between with vp9_zero_run_rate(), in bulk for sparse
+// 16x16 and 32x32 blocks (see vp9_encodemb.h). token_cache is zero-initialized
+// instead of storing ZERO_TOKEN's energy class for every zero coefficient, and
+// only the nonzero coefficients are cleared beyond the final EOB.
+//
+// The RD decisions for the nonzero coefficients are written as selects rather
+// than branches since they are data dependent and hard to predict.
+//
+// The result (qcoeff, dqcoeff, eob and rate) is bit-exact with the
+// per-coefficient formulation: accu_rate is a plain integer sum of the same
+// terms, and every coefficient at a scan position that is not in nz_list has
+// qcoeff == dqcoeff == 0.
+static VPX_FORCE_INLINE int optimize_b_nonzero_impl(
+    MACROBLOCK *mb, int plane, int block, TX_SIZE tx_size, int ctx, int *rate,
+    const int bd_shift, const uint16_t *const cat6_high_cost, const int large) {
   MACROBLOCKD *const xd = &mb->e_mbd;
   struct macroblock_plane *p;
   struct macroblockd_plane *pd;
   const int ref = is_inter_block(xd->mi[0]);
   uint8_t token_cache[MAX_SCAN_VALUE];
+#ifdef __clang_analyzer__
+  int16_t nz_list[MAX_SCAN_VALUE + 1] = { 0 };
+#else
+  int16_t nz_list[MAX_SCAN_VALUE + 1];
+#endif
+  uint32_t dirty_mask[VP9_SCAN_MASK_WORDS];
   const tran_low_t *coeff;
   tran_low_t *qcoeff, *dqcoeff;
-  int eob;
+  int eob, dqv_dc, dqv_ac;
   const PLANE_TYPE plane_type = get_plane_type(plane);
   const int default_eob = 16 << (tx_size << 1);
   const int shift = (tx_size == TX_32X32);
-  const int16_t *dequant_ptr, *scan, *nb;
   const uint8_t *band_translate;
   const ScanOrder *so;
+  const int16_t *scan, *nb;
   const MODE_INFO *mbmi = xd->mi[0];
   const int sharpness = mb->sharpness;
   const int64_t rdadj = (int64_t)mb->rdmult * plane_rd_mult[ref][plane_type];
   const int64_t rdmult =
       (sharpness == 0 ? rdadj >> 1
                       : (rdadj * (8 - sharpness + mbmi->segment_id)) >> 4);
-
   const int64_t rddiv = mb->rddiv;
+  const TOKENVALUE *const value_tokens = vp9_dct_cat_lt_10_value_tokens;
+  const int *const value_cost = vp9_dct_cat_lt_10_value_cost;
+  uint16_t (*token_costs)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
   int64_t rd_cost0, rd_cost1;
   int64_t rate0, rate1;
-  int16_t t0, t1;
-  int i, final_eob;
-  int count_high_values_after_eob = 0;
-#if CONFIG_VP9_HIGHBITDEPTH
-  const uint16_t *cat6_high_cost = vp9_get_high_cost_table(xd->bd);
-#else
-  const uint16_t *cat6_high_cost = vp9_get_high_cost_table(8);
-#endif
-  uint16_t (*token_costs)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
   int64_t eob_cost0, eob_cost1;
+  int16_t t0, t1;
+  int i, k, n_nz, final_eob, use_bulk;
+  int k_best = 0;  // Number of nz_list entries before final_eob.
+  int count_high_values_after_eob = 0;
   int64_t accu_rate = 0;
   // Initialized to the worst possible error for the largest transform size.
   // This ensures that it never goes negative.
   int64_t accu_error = ((int64_t)1) << 50;
-  int64_t best_block_rd_cost = INT64_MAX;
+  int64_t best_block_rd_cost;
   int64_t best_rate;
   int x_prev = 1;
   tran_low_t before_best_eob_qc = 0;
@@ -127,7 +174,8 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
   qcoeff = BLOCK_OFFSET(p->qcoeff, block);
   dqcoeff = BLOCK_OFFSET(pd->dqcoeff, block);
   eob = p->eobs[block];
-  dequant_ptr = pd->dequant;
+  dqv_dc = pd->dequant[0];
+  dqv_ac = pd->dequant[1];
   band_translate = get_band_translate(tx_size);
   so = get_scan(xd, tx_size, plane_type, block);
   scan = so->scan;
@@ -136,12 +184,32 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
 
   assert((!plane_type && !plane) || (plane_type && plane));
   VPX_ASSUME(eob > 0 && eob <= default_eob);
+  assert(bd_shift >= 0);
+  assert(large == (tx_size >= TX_16X16));
 
-  // Seed index 0 so compilers (e.g. GCC -Wmaybe-uninitialized) see token_cache
-  // initialized before iteration 0's neighbor lookup without adding a branch
-  // inside the loop; scan[0] is always 0 and overwritten on iteration 0.
-  token_cache[0] = 0;
   final_eob = 0;
+
+  // This is used in the first iteration, and must be inbounds. We cannot
+  // locally verify that this is in bounds, so we need to verify at runtime.
+  // For now, only verify if we have array-bounds turned on.
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(array_bounds_sanitizer)
+  if (ctx < 0 || ctx > MAX_ENERGY_CLASS) {
+    abort();
+  }
+#endif
+#endif
+
+  // In every VP9 scan order both neighbors of scan position c lie at scan
+  // positions < c (see VP9Scan.NeighborsPrecedeInScanOrder in
+  // test/vp9_scan_test.cc), so every token_cache entry read below is either a
+  // zero coefficient (energy class 0, set here) or a nonzero coefficient
+  // already visited and written in the loop below.
+  vp9_clear_token_cache(token_cache, tx_size);
+  n_nz = vp9_collect_nonzero_coeffs(qcoeff, scan, so->iscan, tx_size, eob,
+                                    nz_list);
+  use_bulk = large && vp9_use_bulk_zero_runs(tx_size, n_nz, eob);
+  if (use_bulk) memset(dirty_mask, 0, (default_eob >> 5) * sizeof(uint32_t));
 
   // Initial RD cost.
   rate0 = vp9_empty_block_rate(mb, plane, tx_size, ctx);
@@ -151,232 +219,205 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
   // For each token, pick one of two choices greedily:
   // (i) First candidate: Keep current quantized value, OR
   // (ii) Second candidate: Reduce quantized value by 1.
-  //
-  // token_cache is filled in scan order as coefficients are visited. It needs
-  // no up-front initialization: in every VP9 scan order both neighbors of scan
-  // position c lie at scan positions < c (see
-  // VP9Scan.NeighborsPrecedeInScanOrder in test/vp9_scan_test.cc), so every
-  // entry that get_coef_context() reads below has already been written during
-  // this pass.
-  for (i = 0; i < eob; i++) {
-    const int rc = scan[i];
-    const int band_cur = band_translate[i];
-    const int token_tree_sel_cur = (x_prev == 0);
-    int x, ctx_cur;
-    uint16_t (*token_costs_cur)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
-    ASSUME_VALID_SCAN_VALUE(rc);
-    VPX_ASSUME(band_cur < COEF_BANDS);
-    x = qcoeff[rc];
-    ctx_cur = (i == 0) ? ctx : get_coef_context(nb, token_cache, i);
-    ASSUME_VALID_ENERGY_CLASS(ctx_cur);
-    token_costs_cur = token_costs + band_cur;
-    if (x == 0) {  // No need to search
-      const int token = vp9_get_token(x);
-      ASSUME_VALID_TOKEN(token);
-      token_cache[rc] = 0;
-      rate0 = (*token_costs_cur)[token_tree_sel_cur][ctx_cur][token];
-      accu_rate += rate0;
-      x_prev = 0;
-      // Note: accu_error does not change.
-    } else {
-      const int dqv = dequant_ptr[rc != 0];
-      // Compute the distortion for quantizing to 0.
-      const int diff_for_zero_raw = (0 - coeff[rc]) * (1 << shift);
-      const int diff_for_zero =
-#if CONFIG_VP9_HIGHBITDEPTH
-          (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH)
-              ? RIGHT_SHIFT_POSSIBLY_NEGATIVE(diff_for_zero_raw, xd->bd - 8)
-              :
-#endif
-              diff_for_zero_raw;
-      const int64_t distortion_for_zero =
-          (int64_t)diff_for_zero * diff_for_zero;
-
-      // Compute the distortion for the first candidate
-      const int diff0_raw = (dqcoeff[rc] - coeff[rc]) * (1 << shift);
-      const int diff0 =
-#if CONFIG_VP9_HIGHBITDEPTH
-          (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH)
-              ? RIGHT_SHIFT_POSSIBLY_NEGATIVE(diff0_raw, xd->bd - 8)
-              :
-#endif  // CONFIG_VP9_HIGHBITDEPTH
-              diff0_raw;
-      const int64_t distortion0 = (int64_t)diff0 * diff0;
-
-      // Compute the distortion for the second candidate
-      const int sign = -(x < 0);        // -1 if x is negative and 0 otherwise.
-      const int x1 = x - 2 * sign - 1;  // abs(x1) = abs(x) - 1.
-      int64_t distortion1;
-      if (x1 != 0) {
-        const int dqv_step =
-#if CONFIG_VP9_HIGHBITDEPTH
-            (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) ? dqv >> (xd->bd - 8)
-                                                          :
-#endif  // CONFIG_VP9_HIGHBITDEPTH
-                                                          dqv;
-        const int diff_step = (dqv_step + sign) ^ sign;
-        const int diff1 = diff0 - diff_step;
-        assert(dqv > 0);  // We aren't right shifting a negative number above.
-        distortion1 = (int64_t)diff1 * diff1;
+  i = 0;
+  for (k = 0; k < n_nz; k++) {
+    const int i_nz = nz_list[k];
+    assert(i <= i_nz);
+    // Run of zero coefficients at scan positions [i, i_nz): no search, only
+    // their token rate is accumulated. accu_error does not change.
+    if (i < i_nz) {
+      // The first zero after a nonzero (or at the start of the block) uses
+      // the token tree selected by the previous coefficient; the following
+      // ones always follow a zero.
+      const int ctx_first =
+          (i == 0) ? ctx : get_coef_context(nb, token_cache, i);
+      const int band_first = band_translate[i];
+      ASSUME_VALID_ENERGY_CLASS(ctx_first);
+      VPX_ASSUME(band_first < COEF_BANDS);
+      accu_rate += token_costs[band_first][x_prev == 0][ctx_first][ZERO_TOKEN];
+      if (use_bulk) {
+        accu_rate += vp9_zero_run_rate(token_costs, band_translate, nb,
+                                       token_cache, dirty_mask, i + 1, i_nz);
       } else {
-        distortion1 = distortion_for_zero;
+        accu_rate += vp9_zero_run_rate(token_costs, band_translate, nb,
+                                       token_cache, NULL, i + 1, i_nz);
       }
-      {
-        // Calculate RDCost for current coeff for the two candidates.
-        const int64_t base_bits0 = vp9_get_token_cost(x, &t0, cat6_high_cost);
-        const int64_t base_bits1 = vp9_get_token_cost(x1, &t1, cat6_high_cost);
-        ASSUME_VALID_TOKEN(t0);
-        ASSUME_VALID_TOKEN(t1);
-        rate0 =
-            base_bits0 + (*token_costs_cur)[token_tree_sel_cur][ctx_cur][t0];
-        rate1 =
-            base_bits1 + (*token_costs_cur)[token_tree_sel_cur][ctx_cur][t1];
+      i = i_nz;
+      x_prev = 0;
+    }
+    {
+      const int rc = scan[i];
+      const int band_cur = band_translate[i];
+      const int token_tree_sel_cur = (x_prev == 0);
+      int x, ctx_cur;
+      uint16_t (*token_costs_cur)[VP9_TOKEN_COST_STRIDE];
+      int dqv;
+      int diff_for_zero_raw, diff_for_zero;
+      int64_t distortion_for_zero;
+      int diff0_raw, diff0;
+      int64_t distortion0;
+      int sign, x1, x1_nonzero, dqv_step, diff_step, diff1;
+      int64_t distortion1;
+      int dqc1_raw, dqc1, dqc0;
+      int rdcost_better_for_x1, use_x1, update_eob, e_t0, e_t1, e_cur;
+      int64_t best_eob_cost_cur, eob_rate0, eob_rate1;
+      // Calculate RD Cost effect on the next coeff for the two candidates.
+      int64_t next_bits0 = 0;
+      int64_t next_bits1 = 0;
+      int64_t next_eob_bits0 = 0;
+      int64_t next_eob_bits1 = 0;
+
+      ASSUME_VALID_SCAN_VALUE(rc);
+      VPX_ASSUME(band_cur < COEF_BANDS);
+      x = qcoeff[rc];
+      ctx_cur = (i == 0) ? ctx : get_coef_context(nb, token_cache, i);
+      ASSUME_VALID_ENERGY_CLASS(ctx_cur);
+      token_costs_cur = token_costs[band_cur][token_tree_sel_cur];
+      dqv = (rc != 0) ? dqv_ac : dqv_dc;
+      // Compute the distortion for quantizing to 0.
+      diff_for_zero_raw = (0 - coeff[rc]) * (1 << shift);
+      diff_for_zero =
+          RIGHT_SHIFT_POSSIBLY_NEGATIVE(diff_for_zero_raw, bd_shift);
+      distortion_for_zero = (int64_t)diff_for_zero * diff_for_zero;
+      // Compute the distortion for the first candidate
+      diff0_raw = (dqcoeff[rc] - coeff[rc]) * (1 << shift);
+      diff0 = RIGHT_SHIFT_POSSIBLY_NEGATIVE(diff0_raw, bd_shift);
+      distortion0 = (int64_t)diff0 * diff0;
+      // Compute the distortion for the second candidate
+      sign = -(x < 0);        // -1 if x is negative and 0 otherwise.
+      x1 = x - 2 * sign - 1;  // abs(x1) = abs(x) - 1.
+      x1_nonzero = (x1 != 0);
+      dqv_step = dqv >> bd_shift;
+      diff_step = (dqv_step + sign) ^ sign;
+      diff1 = diff0 - diff_step;
+      // Quantizing to x1 == 0 has the distortion of quantizing to zero.
+      distortion1 = x1_nonzero ? (int64_t)diff1 * diff1 : distortion_for_zero;
+      // The de-quantized value of the second candidate (0 if x1 == 0).
+      dqc1_raw = x1 * dqv;
+      dqc1 = RIGHT_SHIFT_POSSIBLY_NEGATIVE(dqc1_raw, shift);
+      dqc0 = dqcoeff[rc];
+
+      assert(x != 0);
+      assert(dqv > 0);  // We aren't right shifting a negative number above.
+      // Calculate RDCost for current coeff for the two candidates.
+      rate0 = get_token_cost_local(x, &t0, value_tokens, value_cost,
+                                   cat6_high_cost) +
+              token_costs_cur[ctx_cur][t0];
+      rate1 = get_token_cost_local(x1, &t1, value_tokens, value_cost,
+                                   cat6_high_cost) +
+              token_costs_cur[ctx_cur][t1];
+      ASSUME_VALID_TOKEN(t0);
+      ASSUME_VALID_TOKEN(t1);
+      e_t0 = vp9_pt_energy_class[t0];
+      e_t1 = vp9_pt_energy_class[t1];
+
+      if (i < default_eob - 1) {
+        const int band_next = band_translate[i + 1];
+        // The next coefficient has not been modified yet (and is zero past the
+        // EOB).
+        const int token_next =
+            (i + 1 == eob) ? EOB_TOKEN
+                           : get_token_local(qcoeff[scan[i + 1]], value_tokens);
+        uint16_t (*token_costs_next)[COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
+        const int n0 = nb[2 * (i + 1)];
+        const int n1 = nb[2 * (i + 1) + 1];
+        int e0, e1, ctx_next0, ctx_next1;
+        VPX_ASSUME(band_next < COEF_BANDS);
+        ASSUME_VALID_TOKEN(token_next);
+        token_costs_next = token_costs[band_next];
+        ASSUME_VALID_SCAN_VALUE(n0);
+        ASSUME_VALID_SCAN_VALUE(n1);
+        // token_cache[rc] is only written once the choice below is made, so
+        // use e_t0/e_t1 in its place when rc is a neighbor of position i + 1.
+        e0 = (n0 == rc) ? 0 : token_cache[n0];
+        e1 = (n1 == rc) ? 0 : token_cache[n1];
+        ctx_next0 =
+            (1 + ((n0 == rc) ? e_t0 : e0) + ((n1 == rc) ? e_t0 : e1)) >> 1;
+        ctx_next1 =
+            (1 + ((n0 == rc) ? e_t1 : e0) + ((n1 == rc) ? e_t1 : e1)) >> 1;
+        // Visited token_cache entries and e_t0/e_t1 are valid energy classes,
+        // so their rounded average is at most MAX_ENERGY_CLASS.
+        ASSUME_VALID_ENERGY_CLASS(ctx_next0);
+        ASSUME_VALID_ENERGY_CLASS(ctx_next1);
+        // x != 0, so the next token after the first candidate uses tree 0.
+        next_bits0 = token_costs_next[0][ctx_next0][token_next];
+        next_eob_bits0 = token_costs_next[0][ctx_next0][EOB_TOKEN];
+        next_bits1 = token_costs_next[!x1_nonzero][ctx_next1][token_next];
+        // Only used when x1 != 0.
+        next_eob_bits1 = token_costs_next[0][ctx_next1][EOB_TOKEN];
       }
-      {
-        int rdcost_better_for_x1, eob_rdcost_better_for_x1;
-        int dqc0, dqc1;
-        int64_t best_eob_cost_cur;
-        int64_t eob_rate0, eob_rate1;
-        int use_x1;
-        const int e_t0 = vp9_pt_energy_class[t0];
-        const int e_t1 = vp9_pt_energy_class[t1];
 
-        // Calculate RD Cost effect on the next coeff for the two candidates.
-        int64_t next_bits0 = 0;
-        int64_t next_bits1 = 0;
-        int64_t next_eob_bits0 = 0;
-        int64_t next_eob_bits1 = 0;
-        if (i < default_eob - 1) {
-          int token_tree_sel_next;
-          const int band_next = band_translate[i + 1];
-          const int token_next =
-              (i + 1 != eob) ? vp9_get_token(qcoeff[scan[i + 1]]) : EOB_TOKEN;
-          const int n0 = nb[2 * (i + 1)];
-          const int n1 = nb[2 * (i + 1) + 1];
-          int e0, e1, ctx_next0, ctx_next1;
-          uint16_t (
-              *token_costs_next)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
-          VPX_ASSUME(band_next < COEF_BANDS);
-          token_costs_next = token_costs + band_next;
-          ASSUME_VALID_TOKEN(token_next);
-          ASSUME_VALID_SCAN_VALUE(n0);
-          ASSUME_VALID_SCAN_VALUE(n1);
-          // token_cache[rc] is only written once the choice below is made, so
-          // use e_t0/e_t1 in its place when rc is a neighbor of position i + 1.
-          e0 = (n0 == rc) ? 0 : token_cache[n0];
-          e1 = (n1 == rc) ? 0 : token_cache[n1];
-          ctx_next0 =
-              (1 + ((n0 == rc) ? e_t0 : e0) + ((n1 == rc) ? e_t0 : e1)) >> 1;
-          ctx_next1 =
-              (1 + ((n0 == rc) ? e_t1 : e0) + ((n1 == rc) ? e_t1 : e1)) >> 1;
-          // Visited token_cache entries and e_t0/e_t1 are valid energy classes,
-          // so their rounded average is at most MAX_ENERGY_CLASS.
-          ASSUME_VALID_ENERGY_CLASS(ctx_next0);
-          ASSUME_VALID_ENERGY_CLASS(ctx_next1);
-          token_tree_sel_next = (x == 0);
-          next_bits0 =
-              (*token_costs_next)[token_tree_sel_next][ctx_next0][token_next];
-          next_eob_bits0 =
-              (*token_costs_next)[token_tree_sel_next][ctx_next0][EOB_TOKEN];
-          token_tree_sel_next = (x1 == 0);
-          next_bits1 =
-              (*token_costs_next)[token_tree_sel_next][ctx_next1][token_next];
-          if (x1 != 0) {
-            next_eob_bits1 =
-                (*token_costs_next)[token_tree_sel_next][ctx_next1][EOB_TOKEN];
-          }
-        }
+      // Compare the total RD costs for two candidates.
+      rd_cost0 = RDCOST(rdmult, rddiv, (rate0 + next_bits0), distortion0);
+      rd_cost1 = RDCOST(rdmult, rddiv, (rate1 + next_bits1), distortion1);
+      rdcost_better_for_x1 = (rd_cost1 < rd_cost0);
+      eob_rate0 = accu_rate + rate0 + next_eob_bits0;
+      eob_cost0 = RDCOST(rdmult, rddiv, eob_rate0,
+                         (accu_error + distortion0 - distortion_for_zero));
+      // The EOB alternative of the second candidate is only considered when
+      // x1 != 0.
+      eob_rate1 = accu_rate + rate1 + next_eob_bits1;
+      eob_cost1 = RDCOST(rdmult, rddiv, eob_rate1,
+                         (accu_error + distortion1 - distortion_for_zero));
+      use_x1 = x1_nonzero & (eob_cost1 < eob_cost0);
+      best_eob_cost_cur = use_x1 ? eob_cost1 : eob_cost0;
 
-        // Compare the total RD costs for two candidates.
-        rd_cost0 = RDCOST(rdmult, rddiv, (rate0 + next_bits0), distortion0);
-        rd_cost1 = RDCOST(rdmult, rddiv, (rate1 + next_bits1), distortion1);
-        rdcost_better_for_x1 = (rd_cost1 < rd_cost0);
-        eob_rate0 = accu_rate + rate0 + next_eob_bits0;
-        eob_rate1 = eob_rate0;
-        eob_cost0 = RDCOST(rdmult, rddiv, eob_rate0,
-                           (accu_error + distortion0 - distortion_for_zero));
-        eob_cost1 = eob_cost0;
-        if (x1 != 0) {
-          eob_rate1 = accu_rate + rate1 + next_eob_bits1;
-          eob_cost1 = RDCOST(rdmult, rddiv, eob_rate1,
-                             (accu_error + distortion1 - distortion_for_zero));
-          eob_rdcost_better_for_x1 = (eob_cost1 < eob_cost0);
-        } else {
-          eob_rdcost_better_for_x1 = 0;
-        }
-
-        // Calculate the two candidate de-quantized values.
-        dqc0 = dqcoeff[rc];
-        dqc1 = 0;
-        if (rdcost_better_for_x1 + eob_rdcost_better_for_x1) {
-          if (x1 != 0) {
-            dqc1 = RIGHT_SHIFT_POSSIBLY_NEGATIVE(x1 * dqv, shift);
-          } else {
-            dqc1 = 0;
-          }
-        }
-
-        // Pick and record the better quantized and de-quantized values.
-        if (rdcost_better_for_x1) {
-          qcoeff[rc] = x1;
-          dqcoeff[rc] = dqc1;
-          accu_rate += rate1;
-          accu_error += distortion1 - distortion_for_zero;
-          assert(distortion1 <= distortion_for_zero);
-          token_cache[rc] = e_t1;
-        } else {
-          accu_rate += rate0;
-          accu_error += distortion0 - distortion_for_zero;
-          assert(distortion0 <= distortion_for_zero);
-          token_cache[rc] = e_t0;
-        }
-        if (sharpness > 0 && abs(qcoeff[rc]) > 1) count_high_values_after_eob++;
-        assert(accu_error >= 0);
-        x_prev = qcoeff[rc];  // Update based on selected quantized value.
-
-        use_x1 = (x1 != 0) && eob_rdcost_better_for_x1;
-        best_eob_cost_cur = use_x1 ? eob_cost1 : eob_cost0;
-
-        // Determine whether to move the eob position to i+1
-        if (best_eob_cost_cur < best_block_rd_cost) {
-          best_block_rd_cost = best_eob_cost_cur;
-          final_eob = i + 1;
-          count_high_values_after_eob = 0;
-          best_rate = use_x1 ? eob_rate1 : eob_rate0;
-          if (use_x1) {
-            before_best_eob_qc = x1;
-            before_best_eob_dqc = dqc1;
-          } else {
-            before_best_eob_qc = x;
-            before_best_eob_dqc = dqc0;
-          }
-        }
+      // Pick and record the better quantized and de-quantized values.
+      assert((rdcost_better_for_x1 ? distortion1 : distortion0) <=
+             distortion_for_zero);
+      qcoeff[rc] = rdcost_better_for_x1 ? x1 : x;
+      dqcoeff[rc] = rdcost_better_for_x1 ? dqc1 : dqc0;
+      accu_rate += rdcost_better_for_x1 ? rate1 : rate0;
+      accu_error += (rdcost_better_for_x1 ? distortion1 : distortion0) -
+                    distortion_for_zero;
+      assert(accu_error >= 0);
+      e_cur = rdcost_better_for_x1 ? e_t1 : e_t0;
+      x_prev = rdcost_better_for_x1 ? x1 : x;
+      token_cache[rc] = e_cur;
+      if (use_bulk && e_cur) {
+        vp9_flag_neighbor_users(dirty_mask, so->iscan, rc, tx_size + 2);
       }
+      count_high_values_after_eob += (sharpness > 0) & (abs(x_prev) > 1);
+
+      // Determine whether to move the eob position to i+1
+      update_eob = best_eob_cost_cur < best_block_rd_cost;
+      best_block_rd_cost = update_eob ? best_eob_cost_cur : best_block_rd_cost;
+      final_eob = update_eob ? i + 1 : final_eob;
+      k_best = update_eob ? k + 1 : k_best;
+      count_high_values_after_eob =
+          update_eob ? 0 : count_high_values_after_eob;
+      best_rate = update_eob ? (use_x1 ? eob_rate1 : eob_rate0) : best_rate;
+      before_best_eob_qc = update_eob ? (use_x1 ? x1 : x) : before_best_eob_qc;
+      before_best_eob_dqc =
+          update_eob ? (use_x1 ? dqc1 : dqc0) : before_best_eob_dqc;
+      i++;
     }
   }
+  // Zero coefficients after the last nonzero one only affect accu_rate, which
+  // is no longer used.
+
   if (count_high_values_after_eob > 0) {
-    final_eob = eob - 1;
-    for (; final_eob >= 0; final_eob--) {
-      const int rc = scan[final_eob];
+    // The last nonzero coefficient can only be at a nz_list position.
+    for (k = n_nz - 1; k >= 0; k--) {
+      const int rc = scan[nz_list[k]];
       ASSUME_VALID_SCAN_VALUE(rc);
-      if (qcoeff[rc]) {
-        break;
-      }
+      if (qcoeff[rc]) break;
     }
-    final_eob++;
+    final_eob = (k >= 0) ? nz_list[k] + 1 : 0;
   } else {
     assert(final_eob <= eob);
     if (final_eob > 0) {
       int rc;
       assert(before_best_eob_qc != 0);
-      i = final_eob - 1;
-      rc = scan[i];
+      rc = scan[final_eob - 1];
       ASSUME_VALID_SCAN_VALUE(rc);
       qcoeff[rc] = before_best_eob_qc;
       dqcoeff[rc] = before_best_eob_dqc;
     }
-    for (i = final_eob; i < eob; i++) {
-      int rc = scan[i];
+    // Only coefficients in nz_list can be nonzero at scan positions
+    // [final_eob, eob).
+    for (k = k_best; k < n_nz; k++) {
+      const int rc = scan[nz_list[k]];
       ASSUME_VALID_SCAN_VALUE(rc);
       qcoeff[rc] = 0;
       dqcoeff[rc] = 0;
@@ -385,6 +426,34 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
   if (rate) *rate = (count_high_values_after_eob > 0) ? -1 : (int)best_rate;
   mb->plane[plane].eobs[block] = final_eob;
   return final_eob;
+}
+
+// Kept out-of-line so ThinLTO/FDO does not inline the token_cache frame and
+// trellis loop into block_rd_txfm() and all switch arms of
+// vp9_encode_block_intra(), where most blocks have eob == 0 or skip trellis
+// RDO.
+VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
+                                        TX_SIZE tx_size, int ctx, int *rate) {
+#if CONFIG_VP9_HIGHBITDEPTH
+  const MACROBLOCKD *const xd = &mb->e_mbd;
+  const uint16_t *const cat6_high_cost = vp9_get_high_cost_table(xd->bd);
+  const int bd_shift =
+      (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) ? xd->bd - 8 : 0;
+  if (bd_shift != 0) {
+    return tx_size >= TX_16X16
+               ? optimize_b_nonzero_impl(mb, plane, block, tx_size, ctx, rate,
+                                         bd_shift, cat6_high_cost, 1)
+               : optimize_b_nonzero_impl(mb, plane, block, tx_size, ctx, rate,
+                                         bd_shift, cat6_high_cost, 0);
+  }
+#else
+  const uint16_t *const cat6_high_cost = vp9_get_high_cost_table(8);
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+  return tx_size >= TX_16X16
+             ? optimize_b_nonzero_impl(mb, plane, block, tx_size, ctx, rate, 0,
+                                       cat6_high_cost, 1)
+             : optimize_b_nonzero_impl(mb, plane, block, tx_size, ctx, rate, 0,
+                                       cat6_high_cost, 0);
 }
 #undef RIGHT_SHIFT_POSSIBLY_NEGATIVE
 
