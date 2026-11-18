@@ -657,6 +657,44 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     AVX2_TO_C_8, VP9HighbdIntraPredTest,
     ::testing::Values(
+        HighbdIntraPredParam(&vpx_highbd_dc_predictor_16x16_avx2,
+                             &vpx_highbd_dc_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_dc_left_predictor_16x16_avx2,
+                             &vpx_highbd_dc_left_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_dc_top_predictor_16x16_avx2,
+                             &vpx_highbd_dc_top_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_h_predictor_16x16_avx2,
+                             &vpx_highbd_h_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_d45_predictor_16x16_avx2,
+                             &vpx_highbd_d45_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_d117_predictor_16x16_avx2,
+                             &vpx_highbd_d117_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_d135_predictor_16x16_avx2,
+                             &vpx_highbd_d135_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_d153_predictor_16x16_avx2,
+                             &vpx_highbd_d153_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_tm_predictor_16x16_avx2,
+                             &vpx_highbd_tm_predictor_16x16_c, 16, 8),
+        HighbdIntraPredParam(&vpx_highbd_dc_predictor_32x32_avx2,
+                             &vpx_highbd_dc_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_dc_left_predictor_32x32_avx2,
+                             &vpx_highbd_dc_left_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_dc_top_predictor_32x32_avx2,
+                             &vpx_highbd_dc_top_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_dc_128_predictor_32x32_avx2,
+                             &vpx_highbd_dc_128_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_v_predictor_32x32_avx2,
+                             &vpx_highbd_v_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_h_predictor_32x32_avx2,
+                             &vpx_highbd_h_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_d45_predictor_32x32_avx2,
+                             &vpx_highbd_d45_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_d117_predictor_32x32_avx2,
+                             &vpx_highbd_d117_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_d135_predictor_32x32_avx2,
+                             &vpx_highbd_d135_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_d153_predictor_32x32_avx2,
+                             &vpx_highbd_d153_predictor_32x32_c, 32, 8),
         HighbdIntraPredParam(&vpx_highbd_d63_predictor_16x16_avx2,
                              &vpx_highbd_d63_predictor_16x16_c, 16, 8),
         HighbdIntraPredParam(&vpx_highbd_d63_predictor_32x32_avx2,
@@ -664,10 +702,50 @@ INSTANTIATE_TEST_SUITE_P(
         HighbdIntraPredParam(&vpx_highbd_d207_predictor_16x16_avx2,
                              &vpx_highbd_d207_predictor_16x16_c, 16, 8),
         HighbdIntraPredParam(&vpx_highbd_d207_predictor_32x32_avx2,
-                             &vpx_highbd_d207_predictor_32x32_c, 32, 8)));
+                             &vpx_highbd_d207_predictor_32x32_c, 32, 8),
+        HighbdIntraPredParam(&vpx_highbd_tm_predictor_32x32_avx2,
+                             &vpx_highbd_tm_predictor_32x32_c, 32, 8)));
 INSTANTIATE_TEST_SUITE_P(
     AVX2_TO_C_10, VP9HighbdIntraPredTest,
     ::testing::Values(
+        HighbdIntraPredParam(&vpx_highbd_dc_predictor_16x16_avx2,
+                             &vpx_highbd_dc_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_dc_left_predictor_16x16_avx2,
+                             &vpx_highbd_dc_left_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_dc_top_predictor_16x16_avx2,
+                             &vpx_highbd_dc_top_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_h_predictor_16x16_avx2,
+                             &vpx_highbd_h_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_d45_predictor_16x16_avx2,
+                             &vpx_highbd_d45_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_d117_predictor_16x16_avx2,
+                             &vpx_highbd_d117_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_d135_predictor_16x16_avx2,
+                             &vpx_highbd_d135_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_d153_predictor_16x16_avx2,
+                             &vpx_highbd_d153_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_tm_predictor_16x16_avx2,
+                             &vpx_highbd_tm_predictor_16x16_c, 16, 10),
+        HighbdIntraPredParam(&vpx_highbd_dc_predictor_32x32_avx2,
+                             &vpx_highbd_dc_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_dc_left_predictor_32x32_avx2,
+                             &vpx_highbd_dc_left_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_dc_top_predictor_32x32_avx2,
+                             &vpx_highbd_dc_top_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_dc_128_predictor_32x32_avx2,
+                             &vpx_highbd_dc_128_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_v_predictor_32x32_avx2,
+                             &vpx_highbd_v_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_h_predictor_32x32_avx2,
+                             &vpx_highbd_h_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_d45_predictor_32x32_avx2,
+                             &vpx_highbd_d45_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_d117_predictor_32x32_avx2,
+                             &vpx_highbd_d117_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_d135_predictor_32x32_avx2,
+                             &vpx_highbd_d135_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_d153_predictor_32x32_avx2,
+                             &vpx_highbd_d153_predictor_32x32_c, 32, 10),
         HighbdIntraPredParam(&vpx_highbd_d63_predictor_16x16_avx2,
                              &vpx_highbd_d63_predictor_16x16_c, 16, 10),
         HighbdIntraPredParam(&vpx_highbd_d63_predictor_32x32_avx2,
@@ -675,10 +753,50 @@ INSTANTIATE_TEST_SUITE_P(
         HighbdIntraPredParam(&vpx_highbd_d207_predictor_16x16_avx2,
                              &vpx_highbd_d207_predictor_16x16_c, 16, 10),
         HighbdIntraPredParam(&vpx_highbd_d207_predictor_32x32_avx2,
-                             &vpx_highbd_d207_predictor_32x32_c, 32, 10)));
+                             &vpx_highbd_d207_predictor_32x32_c, 32, 10),
+        HighbdIntraPredParam(&vpx_highbd_tm_predictor_32x32_avx2,
+                             &vpx_highbd_tm_predictor_32x32_c, 32, 10)));
 INSTANTIATE_TEST_SUITE_P(
     AVX2_TO_C_12, VP9HighbdIntraPredTest,
     ::testing::Values(
+        HighbdIntraPredParam(&vpx_highbd_dc_predictor_16x16_avx2,
+                             &vpx_highbd_dc_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_dc_left_predictor_16x16_avx2,
+                             &vpx_highbd_dc_left_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_dc_top_predictor_16x16_avx2,
+                             &vpx_highbd_dc_top_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_h_predictor_16x16_avx2,
+                             &vpx_highbd_h_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_d45_predictor_16x16_avx2,
+                             &vpx_highbd_d45_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_d117_predictor_16x16_avx2,
+                             &vpx_highbd_d117_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_d135_predictor_16x16_avx2,
+                             &vpx_highbd_d135_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_d153_predictor_16x16_avx2,
+                             &vpx_highbd_d153_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_tm_predictor_16x16_avx2,
+                             &vpx_highbd_tm_predictor_16x16_c, 16, 12),
+        HighbdIntraPredParam(&vpx_highbd_dc_predictor_32x32_avx2,
+                             &vpx_highbd_dc_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_dc_left_predictor_32x32_avx2,
+                             &vpx_highbd_dc_left_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_dc_top_predictor_32x32_avx2,
+                             &vpx_highbd_dc_top_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_dc_128_predictor_32x32_avx2,
+                             &vpx_highbd_dc_128_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_v_predictor_32x32_avx2,
+                             &vpx_highbd_v_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_h_predictor_32x32_avx2,
+                             &vpx_highbd_h_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_d45_predictor_32x32_avx2,
+                             &vpx_highbd_d45_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_d117_predictor_32x32_avx2,
+                             &vpx_highbd_d117_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_d135_predictor_32x32_avx2,
+                             &vpx_highbd_d135_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_d153_predictor_32x32_avx2,
+                             &vpx_highbd_d153_predictor_32x32_c, 32, 12),
         HighbdIntraPredParam(&vpx_highbd_d63_predictor_16x16_avx2,
                              &vpx_highbd_d63_predictor_16x16_c, 16, 12),
         HighbdIntraPredParam(&vpx_highbd_d63_predictor_32x32_avx2,
@@ -686,7 +804,112 @@ INSTANTIATE_TEST_SUITE_P(
         HighbdIntraPredParam(&vpx_highbd_d207_predictor_16x16_avx2,
                              &vpx_highbd_d207_predictor_16x16_c, 16, 12),
         HighbdIntraPredParam(&vpx_highbd_d207_predictor_32x32_avx2,
-                             &vpx_highbd_d207_predictor_32x32_c, 32, 12)));
+                             &vpx_highbd_d207_predictor_32x32_c, 32, 12),
+        HighbdIntraPredParam(&vpx_highbd_tm_predictor_32x32_avx2,
+                             &vpx_highbd_tm_predictor_32x32_c, 32, 12)));
+
+struct HighbdTightParam {
+  HighbdTightParam(HighbdIntraPred pred = nullptr,
+                   HighbdIntraPred ref = nullptr, int block_size_value = 0,
+                   int bit_depth_value = 0, bool need_above_m1_val = true)
+      : pred_fn(pred), ref_fn(ref), block_size(block_size_value),
+        bit_depth(bit_depth_value), need_above_m1(need_above_m1_val) {}
+
+  HighbdIntraPred pred_fn;
+  HighbdIntraPred ref_fn;
+  int block_size;
+  int bit_depth;
+  bool need_above_m1;
+};
+
+using VP9HighbdIntraPredTightTest = ::testing::TestWithParam<HighbdTightParam>;
+
+TEST_P(VP9HighbdIntraPredTightTest, TightBuffers) {
+  const HighbdTightParam params = GetParam();
+  const int bs = params.block_size;
+  const ptrdiff_t stride = bs * 3;
+  const int mask = (1 << params.bit_depth) - 1;
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  std::vector<uint16_t> left(bs);
+  std::vector<uint16_t> above((params.need_above_m1 ? 1 : 0) + bs);
+  std::vector<uint16_t> ref_above(1 + 2 * bs);
+  std::vector<uint16_t> dst((bs - 1) * stride + bs);
+  std::vector<uint16_t> ref_dst((bs - 1) * stride + bs);
+  uint16_t *const pred_above = above.data() + (params.need_above_m1 ? 1 : 0);
+  uint16_t *const c_above = ref_above.data() + 1;
+  for (int i = 0; i < 50; ++i) {
+    if (params.need_above_m1) {
+      pred_above[-1] = i == 0 ? mask : (rnd.Rand16() & mask);
+      c_above[-1] = pred_above[-1];
+    } else {
+      c_above[-1] = mask;
+    }
+    for (int x = 0; x < bs; ++x) {
+      pred_above[x] = i == 0 ? mask : (rnd.Rand16() & mask);
+      c_above[x] = pred_above[x];
+    }
+    for (int x = bs; x < 2 * bs; ++x) {
+      c_above[x] = pred_above[bs - 1];
+    }
+    for (int y = 0; y < bs; ++y) {
+      left[y] = i == 0 ? mask : (rnd.Rand16() & mask);
+    }
+    params.ref_fn(ref_dst.data(), stride, c_above, left.data(),
+                  params.bit_depth);
+    ASM_REGISTER_STATE_CHECK(params.pred_fn(dst.data(), stride, pred_above,
+                                            left.data(), params.bit_depth));
+    for (int r = 0; r < bs; ++r) {
+      for (int c = 0; c < bs; ++c) {
+        ASSERT_EQ(ref_dst[r * stride + c], dst[r * stride + c])
+            << "Failed at case " << i << " row " << r << " col " << c;
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2_HighbdTight, VP9HighbdIntraPredTightTest,
+    ::testing::Values(
+        HighbdTightParam(&vpx_highbd_dc_predictor_16x16_avx2,
+                         &vpx_highbd_dc_predictor_16x16_c, 16, 12, false),
+        HighbdTightParam(&vpx_highbd_dc_left_predictor_16x16_avx2,
+                         &vpx_highbd_dc_left_predictor_16x16_c, 16, 12, false),
+        HighbdTightParam(&vpx_highbd_dc_top_predictor_16x16_avx2,
+                         &vpx_highbd_dc_top_predictor_16x16_c, 16, 12, false),
+        HighbdTightParam(&vpx_highbd_h_predictor_16x16_avx2,
+                         &vpx_highbd_h_predictor_16x16_c, 16, 12, false),
+        HighbdTightParam(&vpx_highbd_d45_predictor_16x16_avx2,
+                         &vpx_highbd_d45_predictor_16x16_c, 16, 12, false),
+        HighbdTightParam(&vpx_highbd_d117_predictor_16x16_avx2,
+                         &vpx_highbd_d117_predictor_16x16_c, 16, 12, true),
+        HighbdTightParam(&vpx_highbd_d135_predictor_16x16_avx2,
+                         &vpx_highbd_d135_predictor_16x16_c, 16, 12, true),
+        HighbdTightParam(&vpx_highbd_d153_predictor_16x16_avx2,
+                         &vpx_highbd_d153_predictor_16x16_c, 16, 12, true),
+        HighbdTightParam(&vpx_highbd_tm_predictor_16x16_avx2,
+                         &vpx_highbd_tm_predictor_16x16_c, 16, 12, true),
+        HighbdTightParam(&vpx_highbd_dc_predictor_32x32_avx2,
+                         &vpx_highbd_dc_predictor_32x32_c, 32, 12, false),
+        HighbdTightParam(&vpx_highbd_dc_left_predictor_32x32_avx2,
+                         &vpx_highbd_dc_left_predictor_32x32_c, 32, 12, false),
+        HighbdTightParam(&vpx_highbd_dc_top_predictor_32x32_avx2,
+                         &vpx_highbd_dc_top_predictor_32x32_c, 32, 12, false),
+        HighbdTightParam(&vpx_highbd_dc_128_predictor_32x32_avx2,
+                         &vpx_highbd_dc_128_predictor_32x32_c, 32, 12, false),
+        HighbdTightParam(&vpx_highbd_v_predictor_32x32_avx2,
+                         &vpx_highbd_v_predictor_32x32_c, 32, 12, false),
+        HighbdTightParam(&vpx_highbd_h_predictor_32x32_avx2,
+                         &vpx_highbd_h_predictor_32x32_c, 32, 12, false),
+        HighbdTightParam(&vpx_highbd_d45_predictor_32x32_avx2,
+                         &vpx_highbd_d45_predictor_32x32_c, 32, 12, false),
+        HighbdTightParam(&vpx_highbd_d117_predictor_32x32_avx2,
+                         &vpx_highbd_d117_predictor_32x32_c, 32, 12, true),
+        HighbdTightParam(&vpx_highbd_d135_predictor_32x32_avx2,
+                         &vpx_highbd_d135_predictor_32x32_c, 32, 12, true),
+        HighbdTightParam(&vpx_highbd_d153_predictor_32x32_avx2,
+                         &vpx_highbd_d153_predictor_32x32_c, 32, 12, true),
+        HighbdTightParam(&vpx_highbd_tm_predictor_32x32_avx2,
+                         &vpx_highbd_tm_predictor_32x32_c, 32, 12, true)));
 #endif  // HAVE_AVX2
 
 #if HAVE_SSSE3
