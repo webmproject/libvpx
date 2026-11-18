@@ -1720,6 +1720,9 @@ const SadMxNParam avx2_tests[] = {
   SadMxNParam(16, 32, &vpx_highbd_sad16x32_avx2, 8),
   SadMxNParam(16, 16, &vpx_highbd_sad16x16_avx2, 8),
   SadMxNParam(16, 8, &vpx_highbd_sad16x8_avx2, 8),
+  SadMxNParam(8, 16, &vpx_highbd_sad8x16_avx2, 8),
+  SadMxNParam(8, 8, &vpx_highbd_sad8x8_avx2, 8),
+  SadMxNParam(8, 4, &vpx_highbd_sad8x4_avx2, 8),
 
   SadMxNParam(64, 64, &vpx_highbd_sad64x64_avx2, 10),
   SadMxNParam(64, 32, &vpx_highbd_sad64x32_avx2, 10),
@@ -1729,6 +1732,9 @@ const SadMxNParam avx2_tests[] = {
   SadMxNParam(16, 32, &vpx_highbd_sad16x32_avx2, 10),
   SadMxNParam(16, 16, &vpx_highbd_sad16x16_avx2, 10),
   SadMxNParam(16, 8, &vpx_highbd_sad16x8_avx2, 10),
+  SadMxNParam(8, 16, &vpx_highbd_sad8x16_avx2, 10),
+  SadMxNParam(8, 8, &vpx_highbd_sad8x8_avx2, 10),
+  SadMxNParam(8, 4, &vpx_highbd_sad8x4_avx2, 10),
 
   SadMxNParam(64, 64, &vpx_highbd_sad64x64_avx2, 12),
   SadMxNParam(64, 32, &vpx_highbd_sad64x32_avx2, 12),
@@ -1738,6 +1744,9 @@ const SadMxNParam avx2_tests[] = {
   SadMxNParam(16, 32, &vpx_highbd_sad16x32_avx2, 12),
   SadMxNParam(16, 16, &vpx_highbd_sad16x16_avx2, 12),
   SadMxNParam(16, 8, &vpx_highbd_sad16x8_avx2, 12),
+  SadMxNParam(8, 16, &vpx_highbd_sad8x16_avx2, 12),
+  SadMxNParam(8, 8, &vpx_highbd_sad8x8_avx2, 12),
+  SadMxNParam(8, 4, &vpx_highbd_sad8x4_avx2, 12),
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 };
 INSTANTIATE_TEST_SUITE_P(AVX2, SADTest, ::testing::ValuesIn(avx2_tests));
@@ -1795,6 +1804,9 @@ const SadMxNAvgParam avg_avx2_tests[] = {
   SadMxNAvgParam(16, 32, &vpx_highbd_sad16x32_avg_avx2, 8),
   SadMxNAvgParam(16, 16, &vpx_highbd_sad16x16_avg_avx2, 8),
   SadMxNAvgParam(16, 8, &vpx_highbd_sad16x8_avg_avx2, 8),
+  SadMxNAvgParam(8, 16, &vpx_highbd_sad8x16_avg_avx2, 8),
+  SadMxNAvgParam(8, 8, &vpx_highbd_sad8x8_avg_avx2, 8),
+  SadMxNAvgParam(8, 4, &vpx_highbd_sad8x4_avg_avx2, 8),
   SadMxNAvgParam(64, 64, &vpx_highbd_sad64x64_avg_avx2, 10),
   SadMxNAvgParam(64, 32, &vpx_highbd_sad64x32_avg_avx2, 10),
   SadMxNAvgParam(32, 64, &vpx_highbd_sad32x64_avg_avx2, 10),
@@ -1803,6 +1815,9 @@ const SadMxNAvgParam avg_avx2_tests[] = {
   SadMxNAvgParam(16, 32, &vpx_highbd_sad16x32_avg_avx2, 10),
   SadMxNAvgParam(16, 16, &vpx_highbd_sad16x16_avg_avx2, 10),
   SadMxNAvgParam(16, 8, &vpx_highbd_sad16x8_avg_avx2, 10),
+  SadMxNAvgParam(8, 16, &vpx_highbd_sad8x16_avg_avx2, 10),
+  SadMxNAvgParam(8, 8, &vpx_highbd_sad8x8_avg_avx2, 10),
+  SadMxNAvgParam(8, 4, &vpx_highbd_sad8x4_avg_avx2, 10),
   SadMxNAvgParam(64, 64, &vpx_highbd_sad64x64_avg_avx2, 12),
   SadMxNAvgParam(64, 32, &vpx_highbd_sad64x32_avg_avx2, 12),
   SadMxNAvgParam(32, 64, &vpx_highbd_sad32x64_avg_avx2, 12),
@@ -1811,6 +1826,9 @@ const SadMxNAvgParam avg_avx2_tests[] = {
   SadMxNAvgParam(16, 32, &vpx_highbd_sad16x32_avg_avx2, 12),
   SadMxNAvgParam(16, 16, &vpx_highbd_sad16x16_avg_avx2, 12),
   SadMxNAvgParam(16, 8, &vpx_highbd_sad16x8_avg_avx2, 12),
+  SadMxNAvgParam(8, 16, &vpx_highbd_sad8x16_avg_avx2, 12),
+  SadMxNAvgParam(8, 8, &vpx_highbd_sad8x8_avg_avx2, 12),
+  SadMxNAvgParam(8, 4, &vpx_highbd_sad8x4_avg_avx2, 12),
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 };
 INSTANTIATE_TEST_SUITE_P(AVX2, SADavgTest, ::testing::ValuesIn(avg_avx2_tests));
@@ -1829,6 +1847,9 @@ const SadMxNx4Param x4d_avx2_tests[] = {
   SadMxNx4Param(16, 32, &vpx_highbd_sad16x32x4d_avx2, 8),
   SadMxNx4Param(16, 16, &vpx_highbd_sad16x16x4d_avx2, 8),
   SadMxNx4Param(16, 8, &vpx_highbd_sad16x8x4d_avx2, 8),
+  SadMxNx4Param(8, 16, &vpx_highbd_sad8x16x4d_avx2, 8),
+  SadMxNx4Param(8, 8, &vpx_highbd_sad8x8x4d_avx2, 8),
+  SadMxNx4Param(8, 4, &vpx_highbd_sad8x4x4d_avx2, 8),
   SadMxNx4Param(64, 64, &vpx_highbd_sad64x64x4d_avx2, 10),
   SadMxNx4Param(64, 32, &vpx_highbd_sad64x32x4d_avx2, 10),
   SadMxNx4Param(32, 64, &vpx_highbd_sad32x64x4d_avx2, 10),
@@ -1837,6 +1858,9 @@ const SadMxNx4Param x4d_avx2_tests[] = {
   SadMxNx4Param(16, 32, &vpx_highbd_sad16x32x4d_avx2, 10),
   SadMxNx4Param(16, 16, &vpx_highbd_sad16x16x4d_avx2, 10),
   SadMxNx4Param(16, 8, &vpx_highbd_sad16x8x4d_avx2, 10),
+  SadMxNx4Param(8, 16, &vpx_highbd_sad8x16x4d_avx2, 10),
+  SadMxNx4Param(8, 8, &vpx_highbd_sad8x8x4d_avx2, 10),
+  SadMxNx4Param(8, 4, &vpx_highbd_sad8x4x4d_avx2, 10),
   SadMxNx4Param(64, 64, &vpx_highbd_sad64x64x4d_avx2, 12),
   SadMxNx4Param(64, 32, &vpx_highbd_sad64x32x4d_avx2, 12),
   SadMxNx4Param(32, 64, &vpx_highbd_sad32x64x4d_avx2, 12),
@@ -1845,6 +1869,9 @@ const SadMxNx4Param x4d_avx2_tests[] = {
   SadMxNx4Param(16, 32, &vpx_highbd_sad16x32x4d_avx2, 12),
   SadMxNx4Param(16, 16, &vpx_highbd_sad16x16x4d_avx2, 12),
   SadMxNx4Param(16, 8, &vpx_highbd_sad16x8x4d_avx2, 12),
+  SadMxNx4Param(8, 16, &vpx_highbd_sad8x16x4d_avx2, 12),
+  SadMxNx4Param(8, 8, &vpx_highbd_sad8x8x4d_avx2, 12),
+  SadMxNx4Param(8, 4, &vpx_highbd_sad8x4x4d_avx2, 12),
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 };
 INSTANTIATE_TEST_SUITE_P(AVX2, SADx4Test, ::testing::ValuesIn(x4d_avx2_tests));

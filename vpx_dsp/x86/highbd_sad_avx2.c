@@ -7,6 +7,7 @@
  *  in the file PATENTS.  All contributing project authors may
  *  be found in the AUTHORS file in the root of the source tree.
  */
+#include <assert.h>
 #include <immintrin.h>
 #include "./vpx_dsp_rtcd.h"
 #include "vpx/vpx_integer.h"
@@ -26,10 +27,10 @@ static VPX_FORCE_INLINE void highbd_sad64xH(__m256i *sums_16,
   int i;
   for (i = 0; i < height; ++i) {
     // load src and all ref[]
-    const __m256i s0 = _mm256_load_si256((const __m256i *)src);
-    const __m256i s1 = _mm256_load_si256((const __m256i *)(src + 16));
-    const __m256i s2 = _mm256_load_si256((const __m256i *)(src + 32));
-    const __m256i s3 = _mm256_load_si256((const __m256i *)(src + 48));
+    const __m256i s0 = _mm256_loadu_si256((const __m256i *)src);
+    const __m256i s1 = _mm256_loadu_si256((const __m256i *)(src + 16));
+    const __m256i s2 = _mm256_loadu_si256((const __m256i *)(src + 32));
+    const __m256i s3 = _mm256_loadu_si256((const __m256i *)(src + 48));
     const __m256i r0 = _mm256_loadu_si256((const __m256i *)ref);
     const __m256i r1 = _mm256_loadu_si256((const __m256i *)(ref + 16));
     const __m256i r2 = _mm256_loadu_si256((const __m256i *)(ref + 32));
@@ -101,8 +102,8 @@ static VPX_FORCE_INLINE void highbd_sad32xH(__m256i *sums_16,
   int i;
   for (i = 0; i < height; ++i) {
     // load src and all ref[]
-    const __m256i s0 = _mm256_load_si256((const __m256i *)src);
-    const __m256i s1 = _mm256_load_si256((const __m256i *)(src + 16));
+    const __m256i s0 = _mm256_loadu_si256((const __m256i *)src);
+    const __m256i s1 = _mm256_loadu_si256((const __m256i *)(src + 16));
     const __m256i r0 = _mm256_loadu_si256((const __m256i *)ref);
     const __m256i r1 = _mm256_loadu_si256((const __m256i *)(ref + 16));
     // absolute differences between every ref[] to src
@@ -168,8 +169,8 @@ static VPX_FORCE_INLINE void highbd_sad16xH(__m256i *sums_16,
   int i;
   for (i = 0; i < height; i += 2) {
     // load src and all ref[]
-    const __m256i s0 = _mm256_load_si256((const __m256i *)src);
-    const __m256i s1 = _mm256_load_si256((const __m256i *)(src + src_stride));
+    const __m256i s0 = _mm256_loadu_si256((const __m256i *)src);
+    const __m256i s1 = _mm256_loadu_si256((const __m256i *)(src + src_stride));
     const __m256i r0 = _mm256_loadu_si256((const __m256i *)ref);
     const __m256i r1 = _mm256_loadu_si256((const __m256i *)(ref + ref_stride));
     // absolute differences between every ref[] to src
@@ -261,6 +262,49 @@ unsigned int vpx_highbd_sad16x8_avx2(const uint8_t *src_ptr, int src_stride,
   }
 }
 
+static VPX_FORCE_INLINE unsigned int highbd_sad8xN_avx2(const uint8_t *src_ptr,
+                                                        int src_stride,
+                                                        const uint8_t *ref_ptr,
+                                                        int ref_stride, int n) {
+  const uint16_t *src = CONVERT_TO_SHORTPTR(src_ptr);
+  const uint16_t *ref = CONVERT_TO_SHORTPTR(ref_ptr);
+  __m256i sums_16 = _mm256_setzero_si256();
+  const int src2_stride = src_stride << 1;
+  const int ref2_stride = ref_stride << 1;
+  int i;
+  assert(n <= 16 && n % 2 == 0);
+  for (i = 0; i < n; i += 2) {
+    const __m128i s0 = _mm_loadu_si128((const __m128i *)src);
+    const __m128i s1 = _mm_loadu_si128((const __m128i *)(src + src_stride));
+    const __m128i r0 = _mm_loadu_si128((const __m128i *)ref);
+    const __m128i r1 = _mm_loadu_si128((const __m128i *)(ref + ref_stride));
+    const __m256i s =
+        _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
+    const __m256i r =
+        _mm256_inserti128_si256(_mm256_castsi128_si256(r0), r1, 1);
+    sums_16 =
+        _mm256_add_epi16(sums_16, _mm256_abs_epi16(_mm256_sub_epi16(r, s)));
+    src += src2_stride;
+    ref += ref2_stride;
+  }
+  {
+    const __m256i sums_32 = _mm256_madd_epi16(sums_16, _mm256_set1_epi16(1));
+    return calc_final(sums_32);
+  }
+}
+
+#define HIGHBD_SAD8XN(n)                                                      \
+  unsigned int vpx_highbd_sad8x##n##_avx2(const uint8_t *src, int src_stride, \
+                                          const uint8_t *ref,                 \
+                                          int ref_stride) {                   \
+    return highbd_sad8xN_avx2(src, src_stride, ref, ref_stride, n);           \
+  }
+
+HIGHBD_SAD8XN(4)
+HIGHBD_SAD8XN(8)
+HIGHBD_SAD8XN(16)
+#undef HIGHBD_SAD8XN
+
 // clang-format off
 HIGHBD_SAD64XN(64)
 HIGHBD_SADSKIP64xN(64)
@@ -287,10 +331,10 @@ static VPX_FORCE_INLINE void highbd_sad64xH_avg(__m256i *sums_16,
   int i;
   for (i = 0; i < height; ++i) {
     // load src and all ref[]
-    const __m256i s0 = _mm256_load_si256((const __m256i *)src);
-    const __m256i s1 = _mm256_load_si256((const __m256i *)(src + 16));
-    const __m256i s2 = _mm256_load_si256((const __m256i *)(src + 32));
-    const __m256i s3 = _mm256_load_si256((const __m256i *)(src + 48));
+    const __m256i s0 = _mm256_loadu_si256((const __m256i *)src);
+    const __m256i s1 = _mm256_loadu_si256((const __m256i *)(src + 16));
+    const __m256i s2 = _mm256_loadu_si256((const __m256i *)(src + 32));
+    const __m256i s3 = _mm256_loadu_si256((const __m256i *)(src + 48));
     const __m256i r0 = _mm256_loadu_si256((const __m256i *)ref);
     const __m256i r1 = _mm256_loadu_si256((const __m256i *)(ref + 16));
     const __m256i r2 = _mm256_loadu_si256((const __m256i *)(ref + 32));
@@ -364,8 +408,8 @@ static VPX_FORCE_INLINE void highbd_sad32xH_avg(__m256i *sums_16,
   int i;
   for (i = 0; i < height; ++i) {
     // load src and all ref[]
-    const __m256i s0 = _mm256_load_si256((const __m256i *)src);
-    const __m256i s1 = _mm256_load_si256((const __m256i *)(src + 16));
+    const __m256i s0 = _mm256_loadu_si256((const __m256i *)src);
+    const __m256i s1 = _mm256_loadu_si256((const __m256i *)(src + 16));
     const __m256i r0 = _mm256_loadu_si256((const __m256i *)ref);
     const __m256i r1 = _mm256_loadu_si256((const __m256i *)(ref + 16));
     const __m256i x0 = _mm256_loadu_si256((const __m256i *)sec);
@@ -432,8 +476,8 @@ static VPX_FORCE_INLINE void highbd_sad16xH_avg(__m256i *sums_16,
   int i;
   for (i = 0; i < height; i += 2) {
     // load src and all ref[]
-    const __m256i s0 = _mm256_load_si256((const __m256i *)src);
-    const __m256i s1 = _mm256_load_si256((const __m256i *)(src + src_stride));
+    const __m256i s0 = _mm256_loadu_si256((const __m256i *)src);
+    const __m256i s1 = _mm256_loadu_si256((const __m256i *)(src + src_stride));
     const __m256i r0 = _mm256_loadu_si256((const __m256i *)ref);
     const __m256i r1 = _mm256_loadu_si256((const __m256i *)(ref + ref_stride));
     const __m256i x0 = _mm256_loadu_si256((const __m256i *)sec);
@@ -520,3 +564,50 @@ unsigned int vpx_highbd_sad16x8_avg_avx2(const uint8_t *src_ptr, int src_stride,
     return calc_final(sums_32);
   }
 }
+
+static VPX_FORCE_INLINE unsigned int highbd_sad8xN_avg_avx2(
+    const uint8_t *src_ptr, int src_stride, const uint8_t *ref_ptr,
+    int ref_stride, const uint8_t *second_pred, int n) {
+  const uint16_t *src = CONVERT_TO_SHORTPTR(src_ptr);
+  const uint16_t *ref = CONVERT_TO_SHORTPTR(ref_ptr);
+  const uint16_t *sec = CONVERT_TO_SHORTPTR(second_pred);
+  __m256i sums_16 = _mm256_setzero_si256();
+  const int src2_stride = src_stride << 1;
+  const int ref2_stride = ref_stride << 1;
+  int i;
+  assert(n <= 16 && n % 2 == 0);
+  for (i = 0; i < n; i += 2) {
+    const __m128i s0 = _mm_loadu_si128((const __m128i *)src);
+    const __m128i s1 = _mm_loadu_si128((const __m128i *)(src + src_stride));
+    const __m128i r0 = _mm_loadu_si128((const __m128i *)ref);
+    const __m128i r1 = _mm_loadu_si128((const __m128i *)(ref + ref_stride));
+    const __m256i s =
+        _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
+    const __m256i r =
+        _mm256_inserti128_si256(_mm256_castsi128_si256(r0), r1, 1);
+    const __m256i x = _mm256_loadu_si256((const __m256i *)sec);
+    const __m256i avg = _mm256_avg_epu16(r, x);
+    sums_16 =
+        _mm256_add_epi16(sums_16, _mm256_abs_epi16(_mm256_sub_epi16(avg, s)));
+    src += src2_stride;
+    ref += ref2_stride;
+    sec += 16;
+  }
+  {
+    const __m256i sums_32 = _mm256_madd_epi16(sums_16, _mm256_set1_epi16(1));
+    return calc_final(sums_32);
+  }
+}
+
+#define HIGHBD_SAD8XN_AVG(n)                                                  \
+  unsigned int vpx_highbd_sad8x##n##_avg_avx2(                                \
+      const uint8_t *src, int src_stride, const uint8_t *ref, int ref_stride, \
+      const uint8_t *second_pred) {                                           \
+    return highbd_sad8xN_avg_avx2(src, src_stride, ref, ref_stride,           \
+                                  second_pred, n);                            \
+  }
+
+HIGHBD_SAD8XN_AVG(16)
+HIGHBD_SAD8XN_AVG(8)
+HIGHBD_SAD8XN_AVG(4)
+#undef HIGHBD_SAD8XN_AVG

@@ -7,6 +7,7 @@
  *  in the file PATENTS.  All contributing project authors may
  *  be found in the AUTHORS file in the root of the source tree.
  */
+#include <assert.h>
 #include <immintrin.h>  // AVX2
 #include "./vpx_dsp_rtcd.h"
 #include "vpx/vpx_integer.h"
@@ -29,10 +30,10 @@ static VPX_FORCE_INLINE void highbd_sad64xHx4d(__m256i *sums_16 /*[4]*/,
   int i;
   for (i = 0; i < height; ++i) {
     // load src and all ref[]
-    const __m256i s0 = _mm256_load_si256((const __m256i *)src);
-    const __m256i s1 = _mm256_load_si256((const __m256i *)(src + 16));
-    const __m256i s2 = _mm256_load_si256((const __m256i *)(src + 32));
-    const __m256i s3 = _mm256_load_si256((const __m256i *)(src + 48));
+    const __m256i s0 = _mm256_loadu_si256((const __m256i *)src);
+    const __m256i s1 = _mm256_loadu_si256((const __m256i *)(src + 16));
+    const __m256i s2 = _mm256_loadu_si256((const __m256i *)(src + 32));
+    const __m256i s3 = _mm256_loadu_si256((const __m256i *)(src + 48));
     int x;
 
     for (x = 0; x < 4; ++x) {
@@ -145,8 +146,8 @@ static VPX_FORCE_INLINE void highbd_sad32xHx4d(__m256i *sums_16 /*[4]*/,
     __m256i r[8];
 
     // load src and all ref[]
-    const __m256i s = _mm256_load_si256((const __m256i *)src);
-    const __m256i s2 = _mm256_load_si256((const __m256i *)(src + 16));
+    const __m256i s = _mm256_loadu_si256((const __m256i *)src);
+    const __m256i s2 = _mm256_loadu_si256((const __m256i *)(src + 16));
     r[0] = _mm256_loadu_si256((const __m256i *)refs[0]);
     r[1] = _mm256_loadu_si256((const __m256i *)(refs[0] + 16));
     r[2] = _mm256_loadu_si256((const __m256i *)refs[1]);
@@ -264,7 +265,7 @@ static VPX_FORCE_INLINE void highbd_sad16xHx4d(__m256i *sums_16 /*[4]*/,
     __m256i r[4];
 
     // load src and all ref[]
-    const __m256i s = _mm256_load_si256((const __m256i *)src);
+    const __m256i s = _mm256_loadu_si256((const __m256i *)src);
     r[0] = _mm256_loadu_si256((const __m256i *)refs[0]);
     r[1] = _mm256_loadu_si256((const __m256i *)refs[1]);
     r[2] = _mm256_loadu_si256((const __m256i *)refs[2]);
@@ -437,6 +438,54 @@ void vpx_highbd_sad16x8x4d_avx2(const uint8_t *src_ptr, int src_stride,
   }
 }
 
+static VPX_FORCE_INLINE void highbd_sad8xNx4d_avx2(
+    const uint8_t *src_ptr, int src_stride, const uint8_t *const ref_array[4],
+    int ref_stride, uint32_t sad_array[4], int n) {
+  const uint16_t *src = CONVERT_TO_SHORTPTR(src_ptr);
+  const uint16_t *refs[4];
+  __m256i sums_16[4];
+  const int src2_stride = src_stride << 1;
+  const int ref2_stride = ref_stride << 1;
+  int i, k;
+  assert(n <= 16 && n % 2 == 0);
+
+  refs[0] = CONVERT_TO_SHORTPTR(ref_array[0]);
+  refs[1] = CONVERT_TO_SHORTPTR(ref_array[1]);
+  refs[2] = CONVERT_TO_SHORTPTR(ref_array[2]);
+  refs[3] = CONVERT_TO_SHORTPTR(ref_array[3]);
+  sums_16[0] = _mm256_setzero_si256();
+  sums_16[1] = _mm256_setzero_si256();
+  sums_16[2] = _mm256_setzero_si256();
+  sums_16[3] = _mm256_setzero_si256();
+
+  for (i = 0; i < n; i += 2) {
+    const __m128i s0 = _mm_loadu_si128((const __m128i *)src);
+    const __m128i s1 = _mm_loadu_si128((const __m128i *)(src + src_stride));
+    const __m256i s =
+        _mm256_inserti128_si256(_mm256_castsi128_si256(s0), s1, 1);
+    for (k = 0; k < 4; ++k) {
+      const __m128i rk0 = _mm_loadu_si128((const __m128i *)refs[k]);
+      const __m128i rk1 =
+          _mm_loadu_si128((const __m128i *)(refs[k] + ref_stride));
+      const __m256i rk =
+          _mm256_inserti128_si256(_mm256_castsi128_si256(rk0), rk1, 1);
+      sums_16[k] = _mm256_add_epi16(sums_16[k],
+                                    _mm256_abs_epi16(_mm256_sub_epi16(rk, s)));
+      refs[k] += ref2_stride;
+    }
+    src += src2_stride;
+  }
+
+  {
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256i sums_32[4];
+    for (k = 0; k < 4; ++k) {
+      sums_32[k] = _mm256_madd_epi16(sums_16[k], ones);
+    }
+    calc_final_4(sums_32, sad_array);
+  }
+}
+
 // clang-format off
 HIGHBD_SAD64XNX4D(64)
 HIGHBD_SADSKIP64XNx4D(64)
@@ -459,4 +508,19 @@ HIGHBD_SADSKIP16XNx4D(32)
 HIGHBD_SADSKIP16XNx4D(16)
 
 HIGHBD_SADSKIP16XNx4D(8)
-    // clang-format on
+// clang-format on
+
+#define HIGHBD_SAD8XNX4D(n)                                                   \
+  void vpx_highbd_sad8x##n##x4d_avx2(const uint8_t *src, int src_stride,      \
+                                     const uint8_t *const ref_array[4],       \
+                                     int ref_stride, uint32_t sad_array[4]) { \
+    highbd_sad8xNx4d_avx2(src, src_stride, ref_array, ref_stride, sad_array,  \
+                          n);                                                 \
+  }
+
+    // clang-format off
+HIGHBD_SAD8XNX4D(16)
+HIGHBD_SAD8XNX4D(8)
+HIGHBD_SAD8XNX4D(4)
+// clang-format on
+#undef HIGHBD_SAD8XNX4D
