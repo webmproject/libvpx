@@ -8,10 +8,16 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <tuple>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -60,7 +66,8 @@ using dual_loop_op_t = void (*)(Pixel *s, int p, const uint8_t *blimit0,
 using loop8_param_t = std::tuple<loop_op_t, loop_op_t, int>;
 using dualloop8_param_t = std::tuple<dual_loop_op_t, dual_loop_op_t, int>;
 
-void InitInput(Pixel *s, Pixel *ref_s, ACMRandom *rnd, const uint8_t limit,
+template <typename PixelT>
+void InitInput(PixelT *s, PixelT *ref_s, ACMRandom *rnd, const uint8_t limit,
                const int mask, const int32_t p, const int i) {
   uint16_t tmp_s[kNumCoeffs];
 
@@ -107,12 +114,59 @@ void InitInput(Pixel *s, Pixel *ref_s, ACMRandom *rnd, const uint8_t limit,
 
   for (int j = 0; j < kNumCoeffs; j++) {
     if (i % 2) {
-      s[j] = tmp_s[j] & mask;
+      s[j] = static_cast<PixelT>(tmp_s[j] & mask);
     } else {
-      s[j] = tmp_s[p * (j % p) + j / p] & mask;
+      s[j] = static_cast<PixelT>(tmp_s[p * (j % p) + j / p] & mask);
     }
-    ref_s[j] = s[j];
+    if (ref_s != nullptr) ref_s[j] = s[j];
   }
+}
+
+template <typename PixelT, typename CallFn>
+void MeasureLoopFilterSpeed(int mask, const char *title, CallFn call_fn) {
+  constexpr int kRobustIter = 15;
+  constexpr int kBatchBlocks = 512;
+  constexpr int kBatches = 1000;
+  constexpr size_t kAlignBytes = 32;
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int32_t p = kNumCoeffs / 32;
+  std::vector<PixelT> src_buf(kBatchBlocks * kNumCoeffs + kAlignBytes);
+  std::vector<PixelT> work_buf(kBatchBlocks * kNumCoeffs + kAlignBytes);
+  const auto align_ptr = [](PixelT *ptr) -> PixelT * {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    return reinterpret_cast<PixelT *>((addr + 31) & ~uintptr_t{ 31 });
+  };
+  PixelT *const src = align_ptr(src_buf.data());
+  PixelT *const work = align_ptr(work_buf.data());
+  for (int b = 0; b < kBatchBlocks; ++b) {
+    InitInput<PixelT>(src + b * kNumCoeffs, nullptr, &rnd, 32, mask, p, b);
+  }
+
+  std::vector<int64_t> times(kRobustIter);
+  for (int r = 0; r < kRobustIter; ++r) {
+    int64_t total_ns = 0;
+    for (int batch = 0; batch < kBatches; ++batch) {
+      memcpy(work, src,
+             static_cast<size_t>(kBatchBlocks) * kNumCoeffs * sizeof(PixelT));
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int b = 0; b < kBatchBlocks; ++b) {
+        call_fn(work + b * kNumCoeffs + 8 + 32 * 8);
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      total_ns +=
+          std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+    }
+    times[r] = total_ns;
+  }
+
+  std::sort(times.begin(), times.end());
+  const int64_t med = times[kRobustIter >> 1];
+  int64_t sad = 0;
+  for (int t = 0; t < kRobustIter; ++t) {
+    sad += times[t] > med ? (times[t] - med) : (med - times[t]);
+  }
+  printf("[%10s] %s %.1f ms ( ±%.1f ms )\n", "BENCH ", title, med / 1e6,
+         sad / (kRobustIter * 1e6));
 }
 
 uint8_t GetOuterThresh(ACMRandom *rnd) {
@@ -410,9 +464,262 @@ TEST_P(Loop8Test9Param, ValueCheck) {
          "loopfilter output. "
       << "First failed at test case " << first_failure;
 }
+
+TEST_P(Loop8Test9Param, DISABLED_Speed) {
+  DECLARE_ALIGNED(16, uint8_t, blimit0[16]);
+  DECLARE_ALIGNED(16, uint8_t, limit0[16]);
+  DECLARE_ALIGNED(16, uint8_t, thresh0[16]);
+  DECLARE_ALIGNED(16, uint8_t, blimit1[16]);
+  DECLARE_ALIGNED(16, uint8_t, limit1[16]);
+  DECLARE_ALIGNED(16, uint8_t, thresh1[16]);
+  memset(blimit0, 64, sizeof(blimit0));
+  memset(limit0, 32, sizeof(limit0));
+  memset(thresh0, 2, sizeof(thresh0));
+  memset(blimit1, 64, sizeof(blimit1));
+  memset(limit1, 32, sizeof(limit1));
+  memset(thresh1, 2, sizeof(thresh1));
+  char title[64];
+  snprintf(title, sizeof(title), "bd=%2d ", bit_depth_);
+  MeasureLoopFilterSpeed<Pixel>(mask_, title, [&](Pixel *s) {
+#if CONFIG_VP9_HIGHBITDEPTH
+    loopfilter_op_(s, 32, blimit0, limit0, thresh0, blimit1, limit1, thresh1,
+                   bit_depth_);
+#else
+    loopfilter_op_(s, 32, blimit0, limit0, thresh0, blimit1, limit1, thresh1);
+#endif
+  });
+}
 #endif  // HAVE_NEON || HAVE_SSE2 || (HAVE_DSPR2 || HAVE_MSA &&
         // (!CONFIG_VP9_HIGHBITDEPTH)) || (HAVE_LSX &&
         // (!CONFIG_VP9_HIGHBITDEPTH))
+
+TEST_P(Loop8Test6Param, DISABLED_Speed) {
+  DECLARE_ALIGNED(16, uint8_t, blimit[16]);
+  DECLARE_ALIGNED(16, uint8_t, limit[16]);
+  DECLARE_ALIGNED(16, uint8_t, thresh[16]);
+  memset(blimit, 64, sizeof(blimit));
+  memset(limit, 32, sizeof(limit));
+  memset(thresh, 2, sizeof(thresh));
+  char title[64];
+  snprintf(title, sizeof(title), "bd=%2d ", bit_depth_);
+  MeasureLoopFilterSpeed<Pixel>(mask_, title, [&](Pixel *s) {
+#if CONFIG_VP9_HIGHBITDEPTH
+    loopfilter_op_(s, 32, blimit, limit, thresh, bit_depth_);
+#else
+    loopfilter_op_(s, 32, blimit, limit, thresh);
+#endif
+  });
+}
+
+#if CONFIG_VP9_HIGHBITDEPTH
+using lbd_loop_op_t = void (*)(uint8_t *s, int p, const uint8_t *blimit,
+                               const uint8_t *limit, const uint8_t *thresh);
+using lbd_dual_loop_op_t = void (*)(uint8_t *s, int p, const uint8_t *blimit0,
+                                    const uint8_t *limit0,
+                                    const uint8_t *thresh0,
+                                    const uint8_t *blimit1,
+                                    const uint8_t *limit1,
+                                    const uint8_t *thresh1);
+using lbd_loop8_param_t = std::tuple<lbd_loop_op_t, lbd_loop_op_t>;
+using lbd_dualloop8_param_t =
+    std::tuple<lbd_dual_loop_op_t, lbd_dual_loop_op_t>;
+
+class Loop8LbdTest6Param : public ::testing::TestWithParam<lbd_loop8_param_t> {
+ public:
+  ~Loop8LbdTest6Param() override = default;
+  void SetUp() override {
+    loopfilter_op_ = GET_PARAM(0);
+    ref_loopfilter_op_ = GET_PARAM(1);
+  }
+  void TearDown() override { libvpx_test::ClearSystemState(); }
+
+ protected:
+  lbd_loop_op_t loopfilter_op_;
+  lbd_loop_op_t ref_loopfilter_op_;
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(Loop8LbdTest6Param);
+
+class Loop8LbdTest9Param
+    : public ::testing::TestWithParam<lbd_dualloop8_param_t> {
+ public:
+  ~Loop8LbdTest9Param() override = default;
+  void SetUp() override {
+    loopfilter_op_ = GET_PARAM(0);
+    ref_loopfilter_op_ = GET_PARAM(1);
+  }
+  void TearDown() override { libvpx_test::ClearSystemState(); }
+
+ protected:
+  lbd_dual_loop_op_t loopfilter_op_;
+  lbd_dual_loop_op_t ref_loopfilter_op_;
+};
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(Loop8LbdTest9Param);
+
+TEST_P(Loop8LbdTest6Param, OperationCheck) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int32_t p = kNumCoeffs / 32;
+  DECLARE_ALIGNED(8, uint8_t, s[kNumCoeffs]);
+  DECLARE_ALIGNED(8, uint8_t, ref_s[kNumCoeffs]);
+  int err_count_total = 0;
+  int first_failure = -1;
+  for (int i = 0; i < number_of_iterations; ++i) {
+    int err_count = 0;
+    uint8_t tmp = GetOuterThresh(&rnd);
+    DECLARE_ALIGNED(16, uint8_t, blimit[16]);
+    memset(blimit, tmp, sizeof(blimit));
+    tmp = GetInnerThresh(&rnd);
+    DECLARE_ALIGNED(16, uint8_t, limit[16]);
+    memset(limit, tmp, sizeof(limit));
+    tmp = GetHevThresh(&rnd);
+    DECLARE_ALIGNED(16, uint8_t, thresh[16]);
+    memset(thresh, tmp, sizeof(thresh));
+    InitInput<uint8_t>(s, ref_s, &rnd, *limit, 0xff, p, i);
+    ref_loopfilter_op_(ref_s + 8 + p * 8, p, blimit, limit, thresh);
+    ASM_REGISTER_STATE_CHECK(
+        loopfilter_op_(s + 8 + p * 8, p, blimit, limit, thresh));
+    for (int j = 0; j < kNumCoeffs; ++j) err_count += ref_s[j] != s[j];
+    if (err_count && !err_count_total) first_failure = i;
+    err_count_total += err_count;
+  }
+  EXPECT_EQ(0, err_count_total)
+      << "First failed at test case " << first_failure;
+}
+
+TEST_P(Loop8LbdTest6Param, ValueCheck) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int32_t p = kNumCoeffs / 32;
+  DECLARE_ALIGNED(8, uint8_t, s[kNumCoeffs]);
+  DECLARE_ALIGNED(8, uint8_t, ref_s[kNumCoeffs]);
+  int err_count_total = 0;
+  int first_failure = -1;
+  for (int i = 0; i < number_of_iterations; ++i) {
+    int err_count = 0;
+    uint8_t tmp = GetOuterThresh(&rnd);
+    DECLARE_ALIGNED(16, uint8_t, blimit[16]);
+    memset(blimit, tmp, sizeof(blimit));
+    tmp = GetInnerThresh(&rnd);
+    DECLARE_ALIGNED(16, uint8_t, limit[16]);
+    memset(limit, tmp, sizeof(limit));
+    tmp = GetHevThresh(&rnd);
+    DECLARE_ALIGNED(16, uint8_t, thresh[16]);
+    memset(thresh, tmp, sizeof(thresh));
+    for (int j = 0; j < kNumCoeffs; ++j) {
+      s[j] = rnd.Rand8();
+      ref_s[j] = s[j];
+    }
+    ref_loopfilter_op_(ref_s + 8 + p * 8, p, blimit, limit, thresh);
+    ASM_REGISTER_STATE_CHECK(
+        loopfilter_op_(s + 8 + p * 8, p, blimit, limit, thresh));
+    for (int j = 0; j < kNumCoeffs; ++j) err_count += ref_s[j] != s[j];
+    if (err_count && !err_count_total) first_failure = i;
+    err_count_total += err_count;
+  }
+  EXPECT_EQ(0, err_count_total)
+      << "First failed at test case " << first_failure;
+}
+
+TEST_P(Loop8LbdTest6Param, DISABLED_Speed) {
+  DECLARE_ALIGNED(16, uint8_t, blimit[16]);
+  DECLARE_ALIGNED(16, uint8_t, limit[16]);
+  DECLARE_ALIGNED(16, uint8_t, thresh[16]);
+  memset(blimit, 64, sizeof(blimit));
+  memset(limit, 32, sizeof(limit));
+  memset(thresh, 2, sizeof(thresh));
+  MeasureLoopFilterSpeed<uint8_t>(0xff, "lbd-8b", [&](uint8_t *s) {
+    loopfilter_op_(s, 32, blimit, limit, thresh);
+  });
+}
+
+TEST_P(Loop8LbdTest9Param, OperationCheck) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int32_t p = kNumCoeffs / 32;
+  DECLARE_ALIGNED(8, uint8_t, s[kNumCoeffs]);
+  DECLARE_ALIGNED(8, uint8_t, ref_s[kNumCoeffs]);
+  int err_count_total = 0;
+  int first_failure = -1;
+  for (int i = 0; i < number_of_iterations; ++i) {
+    int err_count = 0;
+    DECLARE_ALIGNED(16, uint8_t, blimit0[16]);
+    DECLARE_ALIGNED(16, uint8_t, limit0[16]);
+    DECLARE_ALIGNED(16, uint8_t, thresh0[16]);
+    DECLARE_ALIGNED(16, uint8_t, blimit1[16]);
+    DECLARE_ALIGNED(16, uint8_t, limit1[16]);
+    DECLARE_ALIGNED(16, uint8_t, thresh1[16]);
+    memset(blimit0, GetOuterThresh(&rnd), sizeof(blimit0));
+    memset(limit0, GetInnerThresh(&rnd), sizeof(limit0));
+    memset(thresh0, GetHevThresh(&rnd), sizeof(thresh0));
+    memset(blimit1, GetOuterThresh(&rnd), sizeof(blimit1));
+    memset(limit1, GetInnerThresh(&rnd), sizeof(limit1));
+    memset(thresh1, GetHevThresh(&rnd), sizeof(thresh1));
+    const uint8_t limit = *limit0 < *limit1 ? *limit0 : *limit1;
+    InitInput<uint8_t>(s, ref_s, &rnd, limit, 0xff, p, i);
+    ref_loopfilter_op_(ref_s + 8 + p * 8, p, blimit0, limit0, thresh0, blimit1,
+                       limit1, thresh1);
+    ASM_REGISTER_STATE_CHECK(loopfilter_op_(s + 8 + p * 8, p, blimit0, limit0,
+                                            thresh0, blimit1, limit1, thresh1));
+    for (int j = 0; j < kNumCoeffs; ++j) err_count += ref_s[j] != s[j];
+    if (err_count && !err_count_total) first_failure = i;
+    err_count_total += err_count;
+  }
+  EXPECT_EQ(0, err_count_total)
+      << "First failed at test case " << first_failure;
+}
+
+TEST_P(Loop8LbdTest9Param, ValueCheck) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int32_t p = kNumCoeffs / 32;
+  DECLARE_ALIGNED(8, uint8_t, s[kNumCoeffs]);
+  DECLARE_ALIGNED(8, uint8_t, ref_s[kNumCoeffs]);
+  int err_count_total = 0;
+  int first_failure = -1;
+  for (int i = 0; i < number_of_iterations; ++i) {
+    int err_count = 0;
+    DECLARE_ALIGNED(16, uint8_t, blimit0[16]);
+    DECLARE_ALIGNED(16, uint8_t, limit0[16]);
+    DECLARE_ALIGNED(16, uint8_t, thresh0[16]);
+    DECLARE_ALIGNED(16, uint8_t, blimit1[16]);
+    DECLARE_ALIGNED(16, uint8_t, limit1[16]);
+    DECLARE_ALIGNED(16, uint8_t, thresh1[16]);
+    memset(blimit0, GetOuterThresh(&rnd), sizeof(blimit0));
+    memset(limit0, GetInnerThresh(&rnd), sizeof(limit0));
+    memset(thresh0, GetHevThresh(&rnd), sizeof(thresh0));
+    memset(blimit1, GetOuterThresh(&rnd), sizeof(blimit1));
+    memset(limit1, GetInnerThresh(&rnd), sizeof(limit1));
+    memset(thresh1, GetHevThresh(&rnd), sizeof(thresh1));
+    for (int j = 0; j < kNumCoeffs; ++j) {
+      s[j] = rnd.Rand8();
+      ref_s[j] = s[j];
+    }
+    ref_loopfilter_op_(ref_s + 8 + p * 8, p, blimit0, limit0, thresh0, blimit1,
+                       limit1, thresh1);
+    ASM_REGISTER_STATE_CHECK(loopfilter_op_(s + 8 + p * 8, p, blimit0, limit0,
+                                            thresh0, blimit1, limit1, thresh1));
+    for (int j = 0; j < kNumCoeffs; ++j) err_count += ref_s[j] != s[j];
+    if (err_count && !err_count_total) first_failure = i;
+    err_count_total += err_count;
+  }
+  EXPECT_EQ(0, err_count_total)
+      << "First failed at test case " << first_failure;
+}
+
+TEST_P(Loop8LbdTest9Param, DISABLED_Speed) {
+  DECLARE_ALIGNED(16, uint8_t, blimit0[16]);
+  DECLARE_ALIGNED(16, uint8_t, limit0[16]);
+  DECLARE_ALIGNED(16, uint8_t, thresh0[16]);
+  DECLARE_ALIGNED(16, uint8_t, blimit1[16]);
+  DECLARE_ALIGNED(16, uint8_t, limit1[16]);
+  DECLARE_ALIGNED(16, uint8_t, thresh1[16]);
+  memset(blimit0, 64, sizeof(blimit0));
+  memset(limit0, 32, sizeof(limit0));
+  memset(thresh0, 2, sizeof(thresh0));
+  memset(blimit1, 64, sizeof(blimit1));
+  memset(limit1, 32, sizeof(limit1));
+  memset(thresh1, 2, sizeof(thresh1));
+  MeasureLoopFilterSpeed<uint8_t>(0xff, "lbd-8b", [&](uint8_t *s) {
+    loopfilter_op_(s, 32, blimit0, limit0, thresh0, blimit1, limit1, thresh1);
+  });
+}
+#endif  // CONFIG_VP9_HIGHBITDEPTH
 
 using std::make_tuple;
 
@@ -485,14 +792,17 @@ INSTANTIATE_TEST_SUITE_P(
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 #endif
 
-#if HAVE_AVX2 && (!CONFIG_VP9_HIGHBITDEPTH)
+#if HAVE_AVX2 && !CONFIG_VP9_HIGHBITDEPTH
 INSTANTIATE_TEST_SUITE_P(
     AVX2, Loop8Test6Param,
-    ::testing::Values(make_tuple(&vpx_lpf_horizontal_16_avx2,
-                                 &vpx_lpf_horizontal_16_c, 8),
-                      make_tuple(&vpx_lpf_horizontal_16_dual_avx2,
-                                 &vpx_lpf_horizontal_16_dual_c, 8)));
-#endif
+    ::testing::Values(
+        make_tuple(&vpx_lpf_horizontal_8_avx2, &vpx_lpf_horizontal_8_c, 8),
+        make_tuple(&vpx_lpf_horizontal_16_avx2, &vpx_lpf_horizontal_16_c, 8),
+        make_tuple(&vpx_lpf_horizontal_16_dual_avx2,
+                   &vpx_lpf_horizontal_16_dual_c, 8),
+        make_tuple(&vpx_lpf_vertical_16_dual_avx2, &vpx_lpf_vertical_16_dual_c,
+                   8)));
+#endif  // HAVE_AVX2 && !CONFIG_VP9_HIGHBITDEPTH
 
 #if HAVE_SSE2
 #if CONFIG_VP9_HIGHBITDEPTH
@@ -535,6 +845,56 @@ INSTANTIATE_TEST_SUITE_P(
                                  &vpx_lpf_vertical_8_dual_c, 8)));
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 #endif
+
+#if HAVE_AVX2 && !CONFIG_VP9_HIGHBITDEPTH
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, Loop8Test9Param,
+    ::testing::Values(make_tuple(&vpx_lpf_horizontal_8_dual_avx2,
+                                 &vpx_lpf_horizontal_8_dual_c, 8)));
+#endif  // HAVE_AVX2 && !CONFIG_VP9_HIGHBITDEPTH
+
+#if CONFIG_VP9_HIGHBITDEPTH
+#if HAVE_SSE2
+INSTANTIATE_TEST_SUITE_P(
+    SSE2, Loop8LbdTest6Param,
+    ::testing::Values(
+        make_tuple(&vpx_lpf_horizontal_4_sse2, &vpx_lpf_horizontal_4_c),
+        make_tuple(&vpx_lpf_horizontal_8_sse2, &vpx_lpf_horizontal_8_c),
+        make_tuple(&vpx_lpf_horizontal_16_sse2, &vpx_lpf_horizontal_16_c),
+        make_tuple(&vpx_lpf_horizontal_16_dual_sse2,
+                   &vpx_lpf_horizontal_16_dual_c),
+        make_tuple(&vpx_lpf_vertical_4_sse2, &vpx_lpf_vertical_4_c),
+        make_tuple(&vpx_lpf_vertical_8_sse2, &vpx_lpf_vertical_8_c),
+        make_tuple(&vpx_lpf_vertical_16_sse2, &vpx_lpf_vertical_16_c),
+        make_tuple(&vpx_lpf_vertical_16_dual_sse2,
+                   &vpx_lpf_vertical_16_dual_c)));
+INSTANTIATE_TEST_SUITE_P(
+    SSE2, Loop8LbdTest9Param,
+    ::testing::Values(
+        make_tuple(&vpx_lpf_horizontal_4_dual_sse2,
+                   &vpx_lpf_horizontal_4_dual_c),
+        make_tuple(&vpx_lpf_horizontal_8_dual_sse2,
+                   &vpx_lpf_horizontal_8_dual_c),
+        make_tuple(&vpx_lpf_vertical_4_dual_sse2, &vpx_lpf_vertical_4_dual_c),
+        make_tuple(&vpx_lpf_vertical_8_dual_sse2, &vpx_lpf_vertical_8_dual_c)));
+#endif  // HAVE_SSE2
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, Loop8LbdTest6Param,
+    ::testing::Values(
+        make_tuple(&vpx_lpf_horizontal_8_avx2, &vpx_lpf_horizontal_8_c),
+        make_tuple(&vpx_lpf_horizontal_16_avx2, &vpx_lpf_horizontal_16_c),
+        make_tuple(&vpx_lpf_horizontal_16_dual_avx2,
+                   &vpx_lpf_horizontal_16_dual_c),
+        make_tuple(&vpx_lpf_vertical_16_dual_avx2,
+                   &vpx_lpf_vertical_16_dual_c)));
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, Loop8LbdTest9Param,
+    ::testing::Values(make_tuple(&vpx_lpf_horizontal_8_dual_avx2,
+                                 &vpx_lpf_horizontal_8_dual_c)));
+#endif  // HAVE_AVX2
+#endif  // CONFIG_VP9_HIGHBITDEPTH
 
 #if HAVE_NEON
 #if CONFIG_VP9_HIGHBITDEPTH
