@@ -575,7 +575,7 @@ if (vpx_config("CONFIG_VP9_HIGHBITDEPTH") eq "yes") {
   specialize qw/vpx_highbd_fdct4x4 sse2 neon/;
 
   add_proto qw/void vpx_highbd_fdct8x8/, "const int16_t *input, tran_low_t *output, int stride";
-  specialize qw/vpx_highbd_fdct8x8 sse2 neon/;
+  specialize qw/vpx_highbd_fdct8x8 sse2 avx2 neon/;
 
   add_proto qw/void vpx_highbd_fdct8x8_1/, "const int16_t *input, tran_low_t *output, int stride";
   specialize qw/vpx_highbd_fdct8x8_1 neon/;
@@ -588,7 +588,7 @@ if (vpx_config("CONFIG_VP9_HIGHBITDEPTH") eq "yes") {
   specialize qw/vpx_highbd_fdct16x16_1 neon/;
 
   add_proto qw/void vpx_highbd_fdct32x32/, "const int16_t *input, tran_low_t *output, int stride";
-  specialize qw/vpx_highbd_fdct32x32 sse2 neon/;
+  specialize qw/vpx_highbd_fdct32x32 sse2 avx2 neon/;
 
   add_proto qw/void vpx_highbd_fdct32x32_rd/, "const int16_t *input, tran_low_t *output, int stride";
   specialize qw/vpx_highbd_fdct32x32_rd sse2 avx2 neon/;
@@ -718,14 +718,14 @@ if (vpx_config("CONFIG_VP9_HIGHBITDEPTH") eq "yes") {
 
   if (vpx_config("CONFIG_EMULATE_HARDWARE") ne "yes") {
     specialize qw/vpx_highbd_idct4x4_16_add neon sse2 sse4_1/;
-    specialize qw/vpx_highbd_idct8x8_64_add neon sse2 sse4_1/;
-    specialize qw/vpx_highbd_idct8x8_12_add neon sse2 sse4_1/;
-    specialize qw/vpx_highbd_idct16x16_256_add neon sse2 sse4_1/;
-    specialize qw/vpx_highbd_idct16x16_38_add neon sse2 sse4_1/;
-    specialize qw/vpx_highbd_idct16x16_10_add neon sse2 sse4_1/;
-    specialize qw/vpx_highbd_idct32x32_1024_add neon sse2 sse4_1/;
-    specialize qw/vpx_highbd_idct32x32_135_add neon sse2 sse4_1/;
-    specialize qw/vpx_highbd_idct32x32_34_add neon sse2 sse4_1/;
+    specialize qw/vpx_highbd_idct8x8_64_add neon sse2 sse4_1 avx2/;
+    specialize qw/vpx_highbd_idct8x8_12_add neon sse2 sse4_1 avx2/;
+    specialize qw/vpx_highbd_idct16x16_256_add neon sse2 sse4_1 avx2/;
+    specialize qw/vpx_highbd_idct16x16_38_add neon sse2 sse4_1 avx2/;
+    specialize qw/vpx_highbd_idct16x16_10_add neon sse2 sse4_1 avx2/;
+    specialize qw/vpx_highbd_idct32x32_1024_add neon sse2 sse4_1 avx2/;
+    specialize qw/vpx_highbd_idct32x32_135_add neon sse2 sse4_1 avx2/;
+    specialize qw/vpx_highbd_idct32x32_34_add neon sse2 sse4_1 avx2/;
   }  # !CONFIG_EMULATE_HARDWARE
 }  # CONFIG_VP9_HIGHBITDEPTH
 }  # CONFIG_VP9

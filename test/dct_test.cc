@@ -838,6 +838,77 @@ TEST(AVX2, Iht8x8ExactMatchC) {
   }
 }
 #endif  // !CONFIG_EMULATE_HARDWARE
+
+#if CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
+static const FuncInfo ht_highbd_avx2_func_info[2] = {
+  { &vp9_highbd_fht8x8_c, &highbd_iht_wrapper<vp9_highbd_iht8x8_64_add_avx2>, 8,
+    2 },
+  { &vp9_highbd_fht16x16_c,
+    &highbd_iht_wrapper<vp9_highbd_iht16x16_256_add_avx2>, 16, 2 }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2_Highbd, TransHT,
+    ::testing::Combine(::testing::Range(0, 2),
+                       ::testing::Values(ht_highbd_avx2_func_info),
+                       ::testing::Range(0, 4),
+                       ::testing::Values(VPX_BITS_8, VPX_BITS_10,
+                                         VPX_BITS_12)));
+
+TEST(AVX2, HighbdIhtExactMatchC) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int bds[] = { 8, 10, 12 };
+  const int sizes[] = { 8, 16 };
+
+  for (int size : sizes) {
+    const int count = size * size;
+    DECLARE_ALIGNED(32, int16_t, in[16 * 16]);
+    DECLARE_ALIGNED(32, tran_low_t, coeff[16 * 16]);
+    for (int bd : bds) {
+      const int max_px = (1 << bd) - 1;
+      for (int tx_type = 0; tx_type < 4; ++tx_type) {
+        for (int trial = 0; trial < 5; ++trial) {
+          for (int i = 0; i < count; ++i) {
+            in[i] = static_cast<int16_t>((rnd.Rand16() % (2 * max_px + 1)) -
+                                         max_px);
+          }
+          if (size == 8) {
+            vp9_highbd_fht8x8_c(in, coeff, 8, tx_type);
+          } else {
+            vp9_highbd_fht16x16_c(in, coeff, 16, tx_type);
+          }
+          const int strides[] = { size, size + 8, size + 32 };
+          for (int stride : strides) {
+            DECLARE_ALIGNED(32, uint16_t, dst_c[16 * 48]);
+            DECLARE_ALIGNED(32, uint16_t, dst_avx2[16 * 48]);
+            for (int r = 0; r < size; ++r) {
+              for (int c = 0; c < stride; ++c) {
+                const uint16_t v = static_cast<uint16_t>(rnd.Rand16() & max_px);
+                dst_c[r * stride + c] = v;
+                dst_avx2[r * stride + c] = v;
+              }
+            }
+            if (size == 8) {
+              vp9_highbd_iht8x8_64_add_c(coeff, dst_c, stride, tx_type, bd);
+              ASM_REGISTER_STATE_CHECK(vp9_highbd_iht8x8_64_add_avx2(
+                  coeff, dst_avx2, stride, tx_type, bd));
+            } else {
+              vp9_highbd_iht16x16_256_add_c(coeff, dst_c, stride, tx_type, bd);
+              ASM_REGISTER_STATE_CHECK(vp9_highbd_iht16x16_256_add_avx2(
+                  coeff, dst_avx2, stride, tx_type, bd));
+            }
+            for (int r = 0; r < size; ++r) {
+              for (int c = 0; c < stride; ++c) {
+                EXPECT_EQ(dst_avx2[r * stride + c], dst_c[r * stride + c]);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+#endif  // CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 #endif  // HAVE_AVX2
 
 #if HAVE_VSX && !CONFIG_EMULATE_HARDWARE && !CONFIG_VP9_HIGHBITDEPTH

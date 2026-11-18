@@ -106,8 +106,7 @@ void iht8x8_12(const tran_low_t *in, uint8_t *out, int stride, int tx_type) {
   vp9_highbd_iht8x8_64_add_c(in, CAST_TO_SHORTPTR(out), stride, tx_type, 12);
 }
 
-#if HAVE_SSE2
-
+#if (HAVE_SSE2 || HAVE_AVX2) && !CONFIG_EMULATE_HARDWARE
 void idct8x8_12_add_10_c(const tran_low_t *in, uint8_t *out, int stride) {
   vpx_highbd_idct8x8_12_add_c(in, CAST_TO_SHORTPTR(out), stride, 10);
 }
@@ -115,6 +114,9 @@ void idct8x8_12_add_10_c(const tran_low_t *in, uint8_t *out, int stride) {
 void idct8x8_12_add_12_c(const tran_low_t *in, uint8_t *out, int stride) {
   vpx_highbd_idct8x8_12_add_c(in, CAST_TO_SHORTPTR(out), stride, 12);
 }
+#endif  // (HAVE_SSE2 || HAVE_AVX2) && !CONFIG_EMULATE_HARDWARE
+
+#if HAVE_SSE2
 
 void idct8x8_12_add_10_sse2(const tran_low_t *in, uint8_t *out, int stride) {
   vpx_highbd_idct8x8_12_add_sse2(in, CAST_TO_SHORTPTR(out), stride, 10);
@@ -814,10 +816,63 @@ INSTANTIATE_TEST_SUITE_P(SSSE3, FwdTrans8x8DCT,
 #endif
 
 #if HAVE_AVX2 && !CONFIG_EMULATE_HARDWARE
+#if CONFIG_VP9_HIGHBITDEPTH
+void idct8x8_12_add_10_avx2(const tran_low_t *in, uint8_t *out, int stride) {
+  vpx_highbd_idct8x8_12_add_avx2(in, CAST_TO_SHORTPTR(out), stride, 10);
+}
+void idct8x8_64_add_10_avx2(const tran_low_t *in, uint8_t *out, int stride) {
+  vpx_highbd_idct8x8_64_add_avx2(in, CAST_TO_SHORTPTR(out), stride, 10);
+}
+void idct8x8_12_add_12_avx2(const tran_low_t *in, uint8_t *out, int stride) {
+  vpx_highbd_idct8x8_12_add_avx2(in, CAST_TO_SHORTPTR(out), stride, 12);
+}
+void idct8x8_64_add_12_avx2(const tran_low_t *in, uint8_t *out, int stride) {
+  vpx_highbd_idct8x8_64_add_avx2(in, CAST_TO_SHORTPTR(out), stride, 12);
+}
+TEST(AVX2, HighbdFdct8x8StrideTest) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(32, tran_low_t, out_ref[64]);
+  DECLARE_ALIGNED(32, tran_low_t, out_avx2[64]);
+  const int strides[] = { 8, 12, 16, 32 };
+  const int max_vals[] = { 1023, 4095 };
+
+  for (int stride : strides) {
+    DECLARE_ALIGNED(32, int16_t, in[8 * 32]);
+    for (int max_val : max_vals) {
+      for (int trial = 0; trial < 20; ++trial) {
+        for (int i = 0; i < 8 * stride; ++i) {
+          in[i] = static_cast<int16_t>((rnd.Rand16() % (2 * max_val + 1)) -
+                                       max_val);
+        }
+        vpx_highbd_fdct8x8_c(in, out_ref, stride);
+        ASM_REGISTER_STATE_CHECK(vpx_highbd_fdct8x8_avx2(in, out_avx2, stride));
+        for (int j = 0; j < 64; ++j) EXPECT_EQ(out_avx2[j], out_ref[j]);
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, FwdTrans8x8DCT,
+    ::testing::Values(
+        make_tuple(&vpx_fdct8x8_avx2, &vpx_idct8x8_64_add_c, 0, VPX_BITS_8),
+        make_tuple(&vpx_highbd_fdct8x8_avx2, &idct8x8_10, 12, VPX_BITS_10),
+        make_tuple(&vpx_highbd_fdct8x8_avx2, &idct8x8_12, 12, VPX_BITS_12)));
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, InvTrans8x8DCT,
+    ::testing::Values(
+        make_tuple(&idct8x8_12_add_10_c, &idct8x8_12_add_10_avx2, 6225,
+                   VPX_BITS_10),
+        make_tuple(&idct8x8_10, &idct8x8_64_add_10_avx2, 6225, VPX_BITS_10),
+        make_tuple(&idct8x8_12_add_12_c, &idct8x8_12_add_12_avx2, 6225,
+                   VPX_BITS_12),
+        make_tuple(&idct8x8_12, &idct8x8_64_add_12_avx2, 6225, VPX_BITS_12)));
+#else
 INSTANTIATE_TEST_SUITE_P(AVX2, FwdTrans8x8DCT,
                          ::testing::Values(make_tuple(&vpx_fdct8x8_avx2,
                                                       &vpx_idct8x8_64_add_c, 0,
                                                       VPX_BITS_8)));
+#endif  // CONFIG_VP9_HIGHBITDEPTH
 INSTANTIATE_TEST_SUITE_P(
     AVX2, FwdTrans8x8HT,
     ::testing::Values(

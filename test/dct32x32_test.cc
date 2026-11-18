@@ -725,16 +725,68 @@ TEST(AVX2, HighbdFdct32x32RdExtremeRange) {
   }
 }
 
+void idct32x32_1024_add_10_avx2(const tran_low_t *in, uint8_t *out,
+                                int stride) {
+  vpx_highbd_idct32x32_1024_add_avx2(in, CAST_TO_SHORTPTR(out), stride, 10);
+}
+void idct32x32_135_add_10_avx2(const tran_low_t *in, uint8_t *out, int stride) {
+  vpx_highbd_idct32x32_135_add_avx2(in, CAST_TO_SHORTPTR(out), stride, 10);
+}
+void idct32x32_135_add_10_c(const tran_low_t *in, uint8_t *out, int stride) {
+  vpx_highbd_idct32x32_135_add_c(in, CAST_TO_SHORTPTR(out), stride, 10);
+}
+void idct32x32_1024_add_12_avx2(const tran_low_t *in, uint8_t *out,
+                                int stride) {
+  vpx_highbd_idct32x32_1024_add_avx2(in, CAST_TO_SHORTPTR(out), stride, 12);
+}
+
+TEST(AVX2, HighbdFdct32x32StrideTest) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(32, tran_low_t, out_ref[kNumCoeffs]);
+  DECLARE_ALIGNED(32, tran_low_t, out_avx2[kNumCoeffs]);
+  const int strides[] = { 32, 40, 64 };
+  const int max_vals[] = { 1023, 4095 };
+
+  for (int stride : strides) {
+    DECLARE_ALIGNED(32, int16_t, in[32 * 64]);
+    for (int max_val : max_vals) {
+      for (int trial = 0; trial < 10; ++trial) {
+        for (int i = 0; i < 32 * stride; ++i) {
+          in[i] = static_cast<int16_t>((rnd.Rand16() % (2 * max_val + 1)) -
+                                       max_val);
+        }
+        vpx_highbd_fdct32x32_c(in, out_ref, stride);
+        ASM_REGISTER_STATE_CHECK(
+            vpx_highbd_fdct32x32_avx2(in, out_avx2, stride));
+        for (int j = 0; j < kNumCoeffs; ++j) EXPECT_EQ(out_avx2[j], out_ref[j]);
+      }
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AVX2, Trans32x32Test,
-    ::testing::Values(make_tuple(&vpx_highbd_fdct32x32_rd_avx2, &idct32x32_10,
-                                 1, VPX_BITS_10),
-                      make_tuple(&vpx_highbd_fdct32x32_rd_avx2, &idct32x32_12,
-                                 1, VPX_BITS_12),
-                      make_tuple(&vpx_fdct32x32_avx2, &vpx_idct32x32_1024_add_c,
-                                 0, VPX_BITS_8),
-                      make_tuple(&vpx_fdct32x32_rd_avx2,
-                                 &vpx_idct32x32_1024_add_c, 1, VPX_BITS_8)));
+    ::testing::Values(
+        make_tuple(&vpx_highbd_fdct32x32_avx2, &idct32x32_10, 0, VPX_BITS_10),
+        make_tuple(&vpx_highbd_fdct32x32_rd_avx2, &idct32x32_10, 1,
+                   VPX_BITS_10),
+        make_tuple(&vpx_highbd_fdct32x32_avx2, &idct32x32_12, 0, VPX_BITS_12),
+        make_tuple(&vpx_highbd_fdct32x32_rd_avx2, &idct32x32_12, 1,
+                   VPX_BITS_12),
+        make_tuple(&vpx_fdct32x32_avx2, &vpx_idct32x32_1024_add_c, 0,
+                   VPX_BITS_8),
+        make_tuple(&vpx_fdct32x32_rd_avx2, &vpx_idct32x32_1024_add_c, 1,
+                   VPX_BITS_8)));
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, InvTrans32x32Test,
+    ::testing::Values(make_tuple(&idct32x32_10, &idct32x32_1024_add_10_avx2, 0,
+                                 VPX_BITS_10, 32, 6225),
+                      make_tuple(&idct32x32_135_add_10_c,
+                                 &idct32x32_135_add_10_avx2, 0, VPX_BITS_10, 16,
+                                 6225),
+                      make_tuple(&idct32x32_12, &idct32x32_1024_add_12_avx2, 0,
+                                 VPX_BITS_12, 32, 6225)));
 #endif  // HAVE_AVX2 && CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 
 #if HAVE_MSA && !CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
