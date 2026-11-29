@@ -4804,6 +4804,189 @@ TEST(EncodeAPI, SvcDeactivateLowerLayersBaseMv) {
   }
 }
 
+// Verify that reusing the cached superblock partition MV in
+// combined_motion_search() validates the candidate against x->mv_limits so
+// vp9_mv_bit_cost() / mv_cost() cannot read out of bounds for extreme ref_mv.
+// Bug: 591187675
+TEST(EncodeAPI, Vp9ReusedPartitionMvCostRange) {
+  constexpr int kWidth = 128;
+  constexpr int kHeight = 16384;
+  constexpr int kBlock = 64;
+  constexpr int kTargetBlock = 254;
+  constexpr int kTargetY = kTargetBlock * kBlock;
+
+  // Generate a non-repeating vertical luma texture across 8-pixel-wide columns
+  // using coprime vertical periods (256, 17, 257) so motion estimation locks
+  // onto the exact vertical displacement of each 64x64 superblock row.
+  auto pattern = [](int x, int y) -> uint8_t {
+    if (x >= 64) return static_cast<uint8_t>((y / 17) & 255);
+    switch ((x >> 3) & 3) {
+      case 0: return static_cast<uint8_t>(y & 255);
+      case 1: return static_cast<uint8_t>((y / 17) & 255);
+      case 2: return static_cast<uint8_t>((y / 257) & 255);
+      default: return static_cast<uint8_t>((y + (y / 257) * 73) & 255);
+    }
+  };
+
+  // Build the initial 128x16384 luma keyframe populated with pattern(x, y).
+  auto make_base_frame = [&]() {
+    std::vector<uint8_t> y(kWidth * kHeight);
+    for (int row = 0; row < kHeight; ++row) {
+      const int off = row * kWidth;
+      for (int col = 0; col < kWidth; ++col) {
+        y[off + col] = pattern(col, row);
+      }
+    }
+    return y;
+  };
+
+  // Build the next luma frame by shifting each 64x64 superblock row vertically
+  // relative to `prev`: block `b` shifts by `-b * ramp_step` pixels so adjacent
+  // rows differ by only `-ramp_step` while accumulating a large negative MV
+  // down the tall frame. When `trigger` is true, `kTargetBlock` instead shifts
+  // by +32 pixels so partition int-pro ME caches a positive MV (+256 in
+  // 1/8-pel) while block `kTargetBlock - 1` above supplies an extreme negative
+  // ref_mv.
+  auto make_delta_frame = [&](const std::vector<uint8_t> &prev, bool trigger,
+                              int ramp_step) {
+    std::vector<uint8_t> out(prev.size());
+    for (int block = 0; block < kHeight / kBlock; ++block) {
+      const int y0 = block * kBlock;
+      const int dy =
+          (trigger && block == kTargetBlock) ? 32 : -block * ramp_step;
+      for (int row = 0; row < kBlock; ++row) {
+        const int src_y = ((y0 + row + dy) % kHeight + kHeight) % kHeight;
+        memcpy(&out[(y0 + row) * kWidth], &prev[src_y * kWidth], kWidth);
+      }
+    }
+    return out;
+  };
+
+  // Flip the MSB of every 32nd luma sample to raise per-superblock source SAD
+  // (driving content_state_sb to kVeryHighSad so choose_partitioning() runs
+  // int-pro ME and enables sb_use_mv_part). When `preserve_target` is true,
+  // keep `kTargetBlock` unperturbed so its +32-pixel match stays clean.
+  auto perturb = [&](std::vector<uint8_t> &y, bool preserve_target) {
+    for (size_t i = 0; i < y.size(); i += 32) {
+      const int row = static_cast<int>(i / kWidth);
+      if (preserve_target && row >= kTargetY && row < kTargetY + kBlock) {
+        continue;
+      }
+      y[i] ^= 0x80;
+    }
+  };
+
+  vpx_codec_iface_t *const iface = vpx_codec_vp9_cx();
+  // Test speeds 8 and 9 where sb_use_mv_part is active in nonrd pickmode.
+  for (int speed : { 8, 9 }) {
+    SCOPED_TRACE(testing::Message() << "speed=" << speed);
+    vpx_codec_enc_cfg_t cfg;
+    ASSERT_EQ(vpx_codec_enc_config_default(iface, &cfg, 0), VPX_CODEC_OK);
+    cfg.g_w = kWidth;
+    cfg.g_h = kHeight;
+    cfg.g_timebase.num = 1;
+    cfg.g_timebase.den = 90000;
+    cfg.g_pass = VPX_RC_ONE_PASS;
+    cfg.g_lag_in_frames = 0;
+    cfg.g_threads = 1;
+    cfg.rc_end_usage = VPX_CBR;
+    cfg.rc_target_bitrate = 1000;
+    cfg.rc_min_quantizer = 8;
+    cfg.rc_max_quantizer = 52;
+    cfg.rc_undershoot_pct = 50;
+    cfg.rc_overshoot_pct = 50;
+    cfg.rc_buf_initial_sz = 500;
+    cfg.rc_buf_optimal_sz = 600;
+    cfg.rc_buf_sz = 1000;
+    cfg.kf_mode = VPX_KF_DISABLED;
+
+    vpx_codec_ctx_t enc;
+    ASSERT_EQ(vpx_codec_enc_init(&enc, iface, &cfg, 0), VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_CPUUSED, speed), VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_MAX_INTRA_BITRATE_PCT, 300),
+              VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_AQ_MODE, 3), VPX_CODEC_OK);
+    ASSERT_EQ(
+        vpx_codec_control(&enc, VP9E_SET_TUNE_CONTENT, VP9E_CONTENT_SCREEN),
+        VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_STATIC_THRESHOLD, 1),
+              VPX_CODEC_OK);
+
+    vpx_image_t *const img =
+        vpx_img_alloc(nullptr, VPX_IMG_FMT_I420, kWidth, kHeight, 16);
+    ASSERT_NE(img, nullptr);
+
+    std::vector<std::vector<uint8_t>> encoded_frames;
+    // Copy luma plane `y` into `img` (with neutral 128 chroma), encode one
+    // real-time VP9 frame at 1 fps (90 kHz timebase), and collect output
+    // bitstream packets for decode verification.
+    auto encode_frame = [&](const std::vector<uint8_t> &y, int idx,
+                            vpx_enc_frame_flags_t flags) {
+      for (int r = 0; r < kHeight; ++r) {
+        memcpy(img->planes[VPX_PLANE_Y] + r * img->stride[VPX_PLANE_Y],
+               &y[r * kWidth], kWidth);
+      }
+      for (int r = 0; r < kHeight / 2; ++r) {
+        memset(img->planes[VPX_PLANE_U] + r * img->stride[VPX_PLANE_U], 128,
+               kWidth / 2);
+        memset(img->planes[VPX_PLANE_V] + r * img->stride[VPX_PLANE_V], 128,
+               kWidth / 2);
+      }
+      ASSERT_EQ(vpx_codec_encode(&enc, img, idx * 90000LL, 90000, flags,
+                                 VPX_DL_REALTIME),
+                VPX_CODEC_OK)
+          << vpx_codec_error_detail(&enc);
+      vpx_codec_iter_t iter = nullptr;
+      const vpx_codec_cx_pkt_t *pkt;
+      while ((pkt = vpx_codec_get_cx_data(&enc, &iter)) != nullptr) {
+        if (pkt->kind == VPX_CODEC_CX_FRAME_PKT) {
+          const auto *buf = static_cast<const uint8_t *>(pkt->data.frame.buf);
+          encoded_frames.emplace_back(buf, buf + pkt->data.frame.sz);
+        }
+      }
+    };
+
+    std::vector<uint8_t> y = make_base_frame();
+    int idx = 0;
+    encode_frame(y, idx++, VPX_EFLAG_FORCE_KF);
+
+    // Ramp per-block vertical shift so block 253 reaches an extreme negative
+    // ref_mv before the trigger frame.
+    const int ramp_steps[] = { 1, 7, 8 };
+    for (int i = 0; i < 3; ++i) {
+      y = make_delta_frame(y, false, ramp_steps[i]);
+      if (i == 0) perturb(y, false);
+      encode_frame(y, idx++, 0);
+    }
+
+    // Shift target block +32 so partition int-pro ME caches a positive MV
+    // while its top neighbor supplies an extreme negative ref_mv.
+    y = make_delta_frame(y, true, 8);
+    perturb(y, true);
+    encode_frame(y, idx++, 0);
+
+    EXPECT_EQ(encoded_frames.size(), 5u);
+
+#if CONFIG_VP9_DECODER &&  \
+    (!CONFIG_SIZE_LIMIT || \
+     (DECODE_WIDTH_LIMIT >= 128 && DECODE_HEIGHT_LIMIT >= 16384))
+    // Verify the encoded stream decodes cleanly.
+    vpx_codec_ctx_t dec;
+    ASSERT_EQ(vpx_codec_dec_init(&dec, vpx_codec_vp9_dx(), nullptr, 0),
+              VPX_CODEC_OK);
+    for (const auto &frame : encoded_frames) {
+      EXPECT_EQ(
+          vpx_codec_decode(&dec, frame.data(),
+                           static_cast<unsigned int>(frame.size()), nullptr, 0),
+          VPX_CODEC_OK);
+    }
+    ASSERT_EQ(vpx_codec_destroy(&dec), VPX_CODEC_OK);
+#endif  // CONFIG_VP9_DECODER && (!CONFIG_SIZE_LIMIT || ...)
+
+    vpx_img_free(img);
+    ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
+  }
+}
 #endif  // CONFIG_VP9_ENCODER
 
 }  // namespace
