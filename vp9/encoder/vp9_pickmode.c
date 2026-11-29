@@ -219,13 +219,26 @@ static int combined_motion_search(VP9_COMP *cpi, MACROBLOCK *x,
   else
     center_mv = tmp_mv->as_mv;
 
-  if (x->sb_use_mv_part) {
-    tmp_mv->as_mv.row = x->sb_mvrow_part >> 3;
-    tmp_mv->as_mv.col = x->sb_mvcol_part >> 3;
-  } else {
-    vp9_full_pixel_search(
-        cpi, x, bsize, &mvp_full, step_param, cpi->sf.mv.search_method, sadpb,
-        cond_cost_list(cpi, cost_list), &center_mv, &tmp_mv->as_mv, INT_MAX, 0);
+  {
+    int use_mv_part = 0;
+    if (x->sb_use_mv_part) {
+      const int sb_mvrow_part = x->sb_mvrow_part >> 3;
+      const int sb_mvcol_part = x->sb_mvcol_part >> 3;
+      if (sb_mvrow_part >= x->mv_limits.row_min &&
+          sb_mvrow_part <= x->mv_limits.row_max &&
+          sb_mvcol_part >= x->mv_limits.col_min &&
+          sb_mvcol_part <= x->mv_limits.col_max) {
+        tmp_mv->as_mv.row = sb_mvrow_part;
+        tmp_mv->as_mv.col = sb_mvcol_part;
+        use_mv_part = 1;
+      }
+    }
+    if (!use_mv_part) {
+      vp9_full_pixel_search(cpi, x, bsize, &mvp_full, step_param,
+                            cpi->sf.mv.search_method, sadpb,
+                            cond_cost_list(cpi, cost_list), &center_mv,
+                            &tmp_mv->as_mv, INT_MAX, 0);
+    }
   }
 
   x->mv_limits = tmp_mv_limits;
