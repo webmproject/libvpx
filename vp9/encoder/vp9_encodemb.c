@@ -74,22 +74,19 @@ static const int plane_rd_mult[REF_TYPES][PLANE_TYPES] = {
 VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
                                         TX_SIZE tx_size, int ctx, int *rate) {
   MACROBLOCKD *const xd = &mb->e_mbd;
-  struct macroblock_plane *const p = &mb->plane[plane];
-  struct macroblockd_plane *const pd = &xd->plane[plane];
+  struct macroblock_plane *p;
+  struct macroblockd_plane *pd;
   const int ref = is_inter_block(xd->mi[0]);
-  uint8_t token_cache[MAX_SCAN_VALUE + 1];
-  const tran_low_t *const coeff = BLOCK_OFFSET(p->coeff, block);
-  tran_low_t *const qcoeff = BLOCK_OFFSET(p->qcoeff, block);
-  tran_low_t *const dqcoeff = BLOCK_OFFSET(pd->dqcoeff, block);
-  const int eob = p->eobs[block];
+  uint8_t token_cache[MAX_SCAN_VALUE];
+  const tran_low_t *coeff;
+  tran_low_t *qcoeff, *dqcoeff;
+  int eob;
   const PLANE_TYPE plane_type = get_plane_type(plane);
   const int default_eob = 16 << (tx_size << 1);
   const int shift = (tx_size == TX_32X32);
-  const int16_t *const dequant_ptr = pd->dequant;
-  const uint8_t *const band_translate = get_band_translate(tx_size);
-  const ScanOrder *const so = get_scan(xd, tx_size, plane_type, block);
-  const int16_t *const scan = so->scan;
-  const int16_t *const nb = so->neighbors;
+  const int16_t *dequant_ptr, *scan, *nb;
+  const uint8_t *band_translate;
+  const ScanOrder *so;
   const MODE_INFO *mbmi = xd->mi[0];
   const int sharpness = mb->sharpness;
   const int64_t rdadj = (int64_t)mb->rdmult * plane_rd_mult[ref][plane_type];
@@ -108,8 +105,7 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
 #else
   const uint16_t *cat6_high_cost = vp9_get_high_cost_table(8);
 #endif
-  unsigned int (*const token_costs)[2][COEFF_CONTEXTS][ENTROPY_TOKENS] =
-      mb->token_costs[tx_size][plane_type][ref];
+  unsigned int (*token_costs)[2][COEFF_CONTEXTS][ENTROPY_TOKENS];
   int64_t eob_cost0, eob_cost1;
   int64_t accu_rate = 0;
   // Initialized to the worst possible error for the largest transform size.
@@ -121,26 +117,31 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
   tran_low_t before_best_eob_qc = 0;
   tran_low_t before_best_eob_dqc = 0;
 
+  VPX_ASSUME(plane >= 0 && plane < MAX_MB_PLANE);
+  VPX_ASSUME(tx_size < TX_SIZES);
+  VPX_ASSUME(ctx >= 0 && ctx < BAND_COEFF_CONTEXTS(0));
+  VPX_ASSUME(block >= 0 && block < (mbmi->sb_type < BLOCK_8X8 ? 4 : 256));
+  p = &mb->plane[plane];
+  pd = &xd->plane[plane];
+  coeff = BLOCK_OFFSET(p->coeff, block);
+  qcoeff = BLOCK_OFFSET(p->qcoeff, block);
+  dqcoeff = BLOCK_OFFSET(pd->dqcoeff, block);
+  eob = p->eobs[block];
+  dequant_ptr = pd->dequant;
+  band_translate = get_band_translate(tx_size);
+  so = get_scan(xd, tx_size, plane_type, block);
+  scan = so->scan;
+  nb = so->neighbors;
+  token_costs = mb->token_costs[tx_size][plane_type][ref];
+
   assert((!plane_type && !plane) || (plane_type && plane));
-  assert(eob > 0);
-  assert(eob <= default_eob);
+  VPX_ASSUME(eob > 0 && eob <= default_eob);
 
   // Seed index 0 so compilers (e.g. GCC -Wmaybe-uninitialized) see token_cache
   // initialized before iteration 0's neighbor lookup without adding a branch
   // inside the loop; scan[0] is always 0 and overwritten on iteration 0.
   token_cache[0] = 0;
   final_eob = 0;
-
-  // This is used in the first iteration, and must be inbounds. We cannot
-  // locally verify that this is in bounds, so we need to verify at runtime.
-  // For now, only verify if we have array-bounds turned on.
-#if defined(__clang__) && defined(__has_feature)
-#if __has_feature(array_bounds_sanitizer)
-  if (ctx < 0 || ctx > MAX_ENERGY_CLASS) {
-    abort();
-  }
-#endif
-#endif
 
   // Initial RD cost.
   rate0 = vp9_empty_block_rate(mb, plane, tx_size, ctx);
@@ -159,14 +160,16 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
   // this pass.
   for (i = 0; i < eob; i++) {
     const int rc = scan[i];
-    ASSUME_VALID_SCAN_VALUE(rc);
-    const int x = qcoeff[rc];
     const int band_cur = band_translate[i];
-    const int ctx_cur = (i == 0) ? ctx : get_coef_context(nb, token_cache, i);
-    ASSUME_VALID_ENERGY_CLASS(ctx_cur);
     const int token_tree_sel_cur = (x_prev == 0);
-    unsigned int (*const token_costs_cur)[2][COEFF_CONTEXTS][ENTROPY_TOKENS] =
-        token_costs + band_cur;
+    int x, ctx_cur;
+    unsigned int (*token_costs_cur)[2][COEFF_CONTEXTS][ENTROPY_TOKENS];
+    ASSUME_VALID_SCAN_VALUE(rc);
+    VPX_ASSUME(band_cur < COEF_BANDS);
+    x = qcoeff[rc];
+    ctx_cur = (i == 0) ? ctx : get_coef_context(nb, token_cache, i);
+    ASSUME_VALID_ENERGY_CLASS(ctx_cur);
+    token_costs_cur = token_costs + band_cur;
     if (x == 0) {  // No need to search
       const int token = vp9_get_token(x);
       ASSUME_VALID_TOKEN(token);
@@ -222,6 +225,8 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
         // Calculate RDCost for current coeff for the two candidates.
         const int64_t base_bits0 = vp9_get_token_cost(x, &t0, cat6_high_cost);
         const int64_t base_bits1 = vp9_get_token_cost(x1, &t1, cat6_high_cost);
+        ASSUME_VALID_TOKEN(t0);
+        ASSUME_VALID_TOKEN(t1);
         rate0 =
             base_bits0 + (*token_costs_cur)[token_tree_sel_cur][ctx_cur][t0];
         rate1 =
@@ -246,21 +251,22 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
           const int band_next = band_translate[i + 1];
           const int token_next =
               (i + 1 != eob) ? vp9_get_token(qcoeff[scan[i + 1]]) : EOB_TOKEN;
-          ASSUME_VALID_TOKEN(token_next);
-          unsigned int (*const token_costs_next)[2][COEFF_CONTEXTS]
-                                                [ENTROPY_TOKENS] =
-                                                    token_costs + band_next;
           const int n0 = nb[2 * (i + 1)];
           const int n1 = nb[2 * (i + 1) + 1];
+          int e0, e1, ctx_next0, ctx_next1;
+          unsigned int (*token_costs_next)[2][COEFF_CONTEXTS][ENTROPY_TOKENS];
+          VPX_ASSUME(band_next < COEF_BANDS);
+          token_costs_next = token_costs + band_next;
+          ASSUME_VALID_TOKEN(token_next);
           ASSUME_VALID_SCAN_VALUE(n0);
           ASSUME_VALID_SCAN_VALUE(n1);
           // token_cache[rc] is only written once the choice below is made, so
           // use e_t0/e_t1 in its place when rc is a neighbor of position i + 1.
-          const int e0 = (n0 == rc) ? 0 : token_cache[n0];
-          const int e1 = (n1 == rc) ? 0 : token_cache[n1];
-          const int ctx_next0 =
+          e0 = (n0 == rc) ? 0 : token_cache[n0];
+          e1 = (n1 == rc) ? 0 : token_cache[n1];
+          ctx_next0 =
               (1 + ((n0 == rc) ? e_t0 : e0) + ((n1 == rc) ? e_t0 : e1)) >> 1;
-          const int ctx_next1 =
+          ctx_next1 =
               (1 + ((n0 == rc) ? e_t1 : e0) + ((n1 == rc) ? e_t1 : e1)) >> 1;
           // Visited token_cache entries and e_t0/e_t1 are valid energy classes,
           // so their rounded average is at most MAX_ENERGY_CLASS.
@@ -352,8 +358,7 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
     for (; final_eob >= 0; final_eob--) {
       const int rc = scan[final_eob];
       ASSUME_VALID_SCAN_VALUE(rc);
-      const int x = qcoeff[rc];
-      if (x) {
+      if (qcoeff[rc]) {
         break;
       }
     }
@@ -857,25 +862,43 @@ void vp9_encode_block_intra(int plane, int block, int row, int col,
   MACROBLOCK *const x = args->x;
   MACROBLOCKD *const xd = &x->e_mbd;
   MODE_INFO *mi = xd->mi[0];
-  struct macroblock_plane *const p = &x->plane[plane];
-  struct macroblockd_plane *const pd = &xd->plane[plane];
-  tran_low_t *coeff = BLOCK_OFFSET(p->coeff, block);
-  tran_low_t *qcoeff = BLOCK_OFFSET(p->qcoeff, block);
-  tran_low_t *dqcoeff = BLOCK_OFFSET(pd->dqcoeff, block);
+  struct macroblock_plane *p;
+  struct macroblockd_plane *pd;
+  tran_low_t *coeff;
+  tran_low_t *qcoeff;
+  tran_low_t *dqcoeff;
   const ScanOrder *scan_order;
   TX_TYPE tx_type = DCT_DCT;
   PREDICTION_MODE mode;
-  const int bwl = b_width_log2_lookup[plane_bsize];
-  const int diff_stride = 4 * (1 << bwl);
+  int bwl;
+  int diff_stride;
   uint8_t *src, *dst;
   int16_t *src_diff;
-  uint16_t *eob = &p->eobs[block];
-  const int src_stride = p->src.stride;
-  const int dst_stride = pd->dst.stride;
+  uint16_t *eob;
+  int src_stride;
+  int dst_stride;
   int enable_trellis_opt = !x->skip_recode;
   ENTROPY_CONTEXT *a = NULL;
   ENTROPY_CONTEXT *l = NULL;
   int entropy_ctx = 0;
+
+  VPX_ASSUME(plane >= 0 && plane < MAX_MB_PLANE);
+  VPX_ASSUME(plane_bsize < BLOCK_SIZES);
+  VPX_ASSUME(tx_size < TX_SIZES);
+  VPX_ASSUME(row >= 0 && row < 16);
+  VPX_ASSUME(col >= 0 && col < 16);
+  VPX_ASSUME(block >= 0 && block < (mi->sb_type < BLOCK_8X8 ? 4 : 256));
+  VPX_ASSUME(mi->ref_frame[0] <= INTRA_FRAME);
+  p = &x->plane[plane];
+  pd = &xd->plane[plane];
+  coeff = BLOCK_OFFSET(p->coeff, block);
+  qcoeff = BLOCK_OFFSET(p->qcoeff, block);
+  dqcoeff = BLOCK_OFFSET(pd->dqcoeff, block);
+  bwl = b_width_log2_lookup[plane_bsize];
+  diff_stride = 4 * (1 << bwl);
+  eob = &p->eobs[block];
+  src_stride = p->src.stride;
+  dst_stride = pd->dst.stride;
   dst = &pd->dst.buf[4 * (row * dst_stride + col)];
   src = &p->src.buf[4 * (row * src_stride + col)];
   src_diff = &p->src_diff[4 * (row * diff_stride + col)];
@@ -893,6 +916,7 @@ void vp9_encode_block_intra(int plane, int block, int row, int col,
       scan_order = &vp9_scan_orders[tx_size][tx_type];
     }
   }
+  VPX_ASSUME(mode < INTRA_MODES);
 
   vp9_predict_intra_block(
       xd, bwl, tx_size, mode, (x->skip_encode || x->fp_src_pred) ? src : dst,

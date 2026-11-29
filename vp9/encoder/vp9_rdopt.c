@@ -16,6 +16,7 @@
 
 #include "vpx_dsp/vpx_dsp_common.h"
 #include "vpx_mem/vpx_mem.h"
+#include "vpx_ports/compiler_attributes.h"
 #include "vpx_ports/mem.h"
 #include "vpx_ports/system_state.h"
 
@@ -360,13 +361,12 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
                        int use_fast_coef_costing) {
   MACROBLOCKD *const xd = &x->e_mbd;
   MODE_INFO *mi = xd->mi[0];
-  const struct macroblock_plane *p = &x->plane[plane];
-  const PLANE_TYPE type = get_plane_type(plane);
-  const int16_t *band_count = &band_counts[tx_size][1];
-  const int eob = p->eobs[block];
-  const tran_low_t *const qcoeff = BLOCK_OFFSET(p->qcoeff, block);
-  unsigned int (*token_costs)[2][COEFF_CONTEXTS][ENTROPY_TOKENS] =
-      x->token_costs[tx_size][type][is_inter_block(mi)];
+  const struct macroblock_plane *p;
+  PLANE_TYPE type;
+  const int16_t *band_count;
+  int eob;
+  const tran_low_t *qcoeff;
+  unsigned int (*token_costs)[2][COEFF_CONTEXTS][ENTROPY_TOKENS];
   uint8_t token_cache[32 * 32];
   int cost;
 #if CONFIG_VP9_HIGHBITDEPTH
@@ -374,6 +374,17 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
 #else
   const uint16_t *cat6_high_cost = vp9_get_high_cost_table(8);
 #endif
+
+  VPX_ASSUME(plane >= 0 && plane < MAX_MB_PLANE);
+  VPX_ASSUME(tx_size < TX_SIZES);
+  VPX_ASSUME(pt >= 0 && pt < BAND_COEFF_CONTEXTS(0));
+  p = &x->plane[plane];
+  type = get_plane_type(plane);
+  band_count = &band_counts[tx_size][1];
+  eob = p->eobs[block];
+  VPX_ASSUME(eob >= 0 && eob <= (16 << (tx_size << 1)));
+  qcoeff = BLOCK_OFFSET(p->qcoeff, block);
+  token_costs = x->token_costs[tx_size][type][is_inter_block(mi)];
 
   // Check for consistency of tx_size with mode info
   assert(type == PLANE_TYPE_Y
@@ -392,6 +403,7 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
       int v = qcoeff[0];
       int16_t prev_t;
       cost = vp9_get_token_cost(v, &prev_t, cat6_high_cost);
+      ASSUME_VALID_TOKEN(prev_t);
       cost += (*token_costs)[0][pt][prev_t];
 
       token_cache[0] = vp9_pt_energy_class[prev_t];
@@ -401,9 +413,11 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
       for (c = 1; c < eob; c++) {
         const int rc = scan[c];
         int16_t t;
+        ASSUME_VALID_SCAN_VALUE(rc);
 
         v = qcoeff[rc];
         cost += vp9_get_token_cost(v, &t, cat6_high_cost);
+        ASSUME_VALID_TOKEN(t);
         cost += (*token_costs)[!prev_t][!prev_t][t];
         prev_t = t;
         if (!--band_left) {
@@ -424,6 +438,7 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
       int16_t tok;
       unsigned int (*tok_cost_ptr)[COEFF_CONTEXTS][ENTROPY_TOKENS];
       cost = vp9_get_token_cost(v, &tok, cat6_high_cost);
+      ASSUME_VALID_TOKEN(tok);
       cost += (*token_costs)[0][pt][tok];
 
       token_cache[0] = vp9_pt_energy_class[tok];
@@ -434,10 +449,13 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
       // ac tokens
       for (c = 1; c < eob; c++) {
         const int rc = scan[c];
+        ASSUME_VALID_SCAN_VALUE(rc);
 
         v = qcoeff[rc];
         cost += vp9_get_token_cost(v, &tok, cat6_high_cost);
+        ASSUME_VALID_TOKEN(tok);
         pt = get_coef_context(nb, token_cache, c);
+        ASSUME_VALID_ENERGY_CLASS(pt);
         cost += (*tok_cost_ptr)[pt][tok];
         token_cache[rc] = vp9_pt_energy_class[tok];
         if (!--band_left) {
@@ -450,6 +468,7 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
       // eob token
       if (band_left) {
         pt = get_coef_context(nb, token_cache, c);
+        ASSUME_VALID_ENERGY_CLASS(pt);
         cost += (*token_costs)[0][pt][EOB_TOKEN];
       }
     }
@@ -707,13 +726,12 @@ static void block_rd_txfm(int plane, int block, int blk_row, int blk_col,
   int trellis_rate = -1;
   int64_t dist = INT64_MAX;
   int64_t sse = INT64_MAX;
-  const int coeff_ctx =
-      combine_entropy_contexts(args->t_left[blk_row], args->t_above[blk_col]);
+  int coeff_ctx;
   struct buf_2d *recon = args->this_recon;
-  const BLOCK_SIZE tx_bsize = txsize_to_bsize[tx_size];
-  const struct macroblockd_plane *const pd = &xd->plane[plane];
-  const int dst_stride = pd->dst.stride;
-  const uint8_t *dst = &pd->dst.buf[4 * (blk_row * dst_stride + blk_col)];
+  BLOCK_SIZE tx_bsize;
+  const struct macroblockd_plane *pd;
+  int dst_stride;
+  const uint8_t *dst;
   const int enable_trellis_opt = args->cpi->sf.trellis_opt_tx_rd.method;
   const double trellis_opt_thresh = args->cpi->sf.trellis_opt_tx_rd.thresh;
   int sse_calc_done = 0;
@@ -743,6 +761,21 @@ static void block_rd_txfm(int plane, int block, int blk_row, int blk_col,
                                         &mi->skip,
                                         &trellis_rate };
 #endif
+
+  VPX_ASSUME(plane >= 0 && plane < MAX_MB_PLANE);
+  VPX_ASSUME(plane_bsize < BLOCK_SIZES);
+  VPX_ASSUME(tx_size < TX_SIZES);
+  VPX_ASSUME(blk_row >= 0 && blk_row < 16);
+  VPX_ASSUME(blk_col >= 0 && blk_col < 16);
+  VPX_ASSUME(block >= 0 && block < 256);
+  coeff_ctx =
+      combine_entropy_contexts(args->t_left[blk_row], args->t_above[blk_col]);
+  VPX_ASSUME(coeff_ctx >= 0 && coeff_ctx < BAND_COEFF_CONTEXTS(0));
+  tx_bsize = txsize_to_bsize[tx_size];
+  VPX_ASSUME(tx_bsize < BLOCK_SIZES);
+  pd = &xd->plane[plane];
+  dst_stride = pd->dst.stride;
+  dst = &pd->dst.buf[4 * (blk_row * dst_stride + blk_col)];
 
   if (args->exit_early) return;
 
@@ -782,8 +815,10 @@ static void block_rd_txfm(int plane, int block, int blk_row, int blk_col,
     }
   } else {
     int skip_txfm_flag = SKIP_TXFM_NONE;
-    if (max_txsize_lookup[plane_bsize] == tx_size)
+    if (max_txsize_lookup[plane_bsize] == tx_size) {
+      VPX_ASSUME((block >> (tx_size << 1)) < 4);
       skip_txfm_flag = x->skip_txfm[(plane << 2) + (block >> (tx_size << 1))];
+    }
 
     // This reduces the risk of bad perceptual quality due to bad prediction.
     // We always force the encoder to perform transform and quantization.
@@ -813,6 +848,7 @@ static void block_rd_txfm(int plane, int block, int blk_row, int blk_col,
       tran_low_t *const dqcoeff = BLOCK_OFFSET(xd->plane[plane].dqcoeff, block);
       vp9_xform_quant_dc(x, plane, block, blk_row, blk_col, plane_bsize,
                          tx_size);
+      VPX_ASSUME((block >> (tx_size << 1)) < 4);
       sse = x->bsse[(plane << 2) + (block >> (tx_size << 1))] << 4;
       dist = sse;
       if (x->plane[plane].eobs[block]) {
@@ -960,6 +996,7 @@ static void choose_tx_size_from_rd(VP9_COMP *cpi, MACROBLOCK *x, int *rate,
   DECLARE_ALIGNED(16, uint8_t, recon_buf[TX_SIZES][64 * 64]);
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 
+  VPX_ASSUME(max_tx_size < TX_SIZES);
   assert(skip_prob > 0);
   s0 = vp9_cost_bit(skip_prob, 0);
   s1 = vp9_cost_bit(skip_prob, 1);
@@ -3505,16 +3542,15 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
   uint8_t ref_frame_skip_mask[2] = { 0, 1 };
   uint16_t mode_skip_mask[MAX_REF_FRAMES] = { 0 };
   int mode_skip_start = sf->mode_skip_start + 1;
-  const int *const rd_threshes = rd_opt->threshes[segment_id][bsize];
-  const int *const rd_thresh_freq_fact = tile_data->thresh_freq_fact[bsize];
+  const int *rd_threshes;
+  const int *rd_thresh_freq_fact;
   int64_t mode_threshold[MAX_MODES];
-  int8_t *tile_mode_map = tile_data->mode_map[bsize];
+  int8_t *tile_mode_map;
   int8_t mode_map[MAX_MODES];  // Maintain mode_map information locally to avoid
                                // lock mechanism involved with reads from
                                // tile_mode_map
   const int mode_search_skip_flags = sf->mode_search_skip_flags;
-  const int is_rect_partition =
-      num_4x4_blocks_wide_lookup[bsize] != num_4x4_blocks_high_lookup[bsize];
+  int is_rect_partition;
   int64_t mask_filter = 0;
   int64_t filter_cache[SWITCHABLE_FILTER_CONTEXTS];
 
@@ -3531,6 +3567,12 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
 #endif  // CONFIG_VP9_HIGHBITDEPTH
   recon_buf.stride = 64;
   recon = cpi->oxcf.content == VP9E_CONTENT_FILM ? &recon_buf : 0;
+  VPX_ASSUME(bsize < BLOCK_SIZES && segment_id < MAX_SEGMENTS);
+  rd_threshes = rd_opt->threshes[segment_id][bsize];
+  rd_thresh_freq_fact = tile_data->thresh_freq_fact[bsize];
+  tile_mode_map = tile_data->mode_map[bsize];
+  is_rect_partition =
+      num_4x4_blocks_wide_lookup[bsize] != num_4x4_blocks_high_lookup[bsize];
 
   vp9_zero(best_mbmode);
 
@@ -3639,6 +3681,7 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
     ref_frame_skip_mask[1] |= (1 << INTRA_FRAME);
   }
 
+  VPX_ASSUME(max_txsize_lookup[bsize] < TX_SIZES);
   mode_skip_mask[INTRA_FRAME] |=
       (uint16_t)~(sf->intra_y_mode_mask[max_txsize_lookup[bsize]]);
 
@@ -3652,11 +3695,13 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
   while (midx > 4) {
     uint8_t end_pos = 0;
     for (i = 5; i < midx; ++i) {
-      if (mode_threshold[tile_mode_map[i - 1]] >
-          mode_threshold[tile_mode_map[i]]) {
-        uint8_t tmp = tile_mode_map[i];
-        tile_mode_map[i] = tile_mode_map[i - 1];
-        tile_mode_map[i - 1] = tmp;
+      const int8_t prev_mode = tile_mode_map[i - 1];
+      const int8_t cur_mode = tile_mode_map[i];
+      VPX_ASSUME(prev_mode >= 0 && prev_mode < MAX_MODES);
+      VPX_ASSUME(cur_mode >= 0 && cur_mode < MAX_MODES);
+      if (mode_threshold[prev_mode] > mode_threshold[cur_mode]) {
+        tile_mode_map[i] = prev_mode;
+        tile_mode_map[i - 1] = cur_mode;
         end_pos = i;
       }
     }
@@ -3678,15 +3723,22 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
     int64_t total_sse = INT64_MAX;
     int early_term = 0;
 
+    VPX_ASSUME(mode_index >= 0 && mode_index < MAX_MODES);
     this_mode = vp9_mode_order[mode_index].mode;
     ref_frame = vp9_mode_order[mode_index].ref_frame[0];
     second_ref_frame = vp9_mode_order[mode_index].ref_frame[1];
+    VPX_ASSUME(this_mode < MB_MODE_COUNT);
+    VPX_ASSUME(ref_frame >= INTRA_FRAME && ref_frame < MAX_REF_FRAMES);
+    VPX_ASSUME(second_ref_frame >= NO_REF_FRAME &&
+               second_ref_frame < MAX_REF_FRAMES);
 
     vp9_zero(x->sum_y_eobs);
     comp_pred = second_ref_frame > INTRA_FRAME;
     if (!comp_pred && ref_frame != INTRA_FRAME &&
-        sf->prune_single_mode_based_on_mv_diff_mode_rate)
+        sf->prune_single_mode_based_on_mv_diff_mode_rate) {
+      VPX_ASSUME(this_mode >= NEARESTMV);
       single_mode_rate[ref_frame][INTER_OFFSET(this_mode)] = INT_MAX;
+    }
 
     if (is_rect_partition) {
       if (ctx->skip_ref_frame_mask & (1 << ref_frame)) continue;
@@ -3862,8 +3914,7 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
 #endif
       if (rate_y == INT_MAX) continue;
 
-      uv_tx = uv_txsize_lookup[bsize][mi->tx_size][pd->subsampling_x]
-                              [pd->subsampling_y];
+      uv_tx = get_uv_tx_size(mi, pd);
 #if CONFIG_COLLECT_COMPONENT_TIMING
       start_timing(cpi, intra_mode_search_time);
 #endif
@@ -4024,6 +4075,7 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
         best_mode_skippable = skippable;
 
         if (!x->select_tx_size) swap_block_ptr(x, ctx, 1, 0, 0, max_plane);
+        VPX_ASSUME(mi->tx_size < TX_SIZES);
         memcpy(ctx->zcoeff_blk, x->zcoeff_blk[mi->tx_size],
                sizeof(ctx->zcoeff_blk[0]) * ctx->num_4x4_blk);
         ctx->sum_y_eobs = x->sum_y_eobs[mi->tx_size];
@@ -4114,6 +4166,8 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
     const MV_REFERENCE_FRAME refs[2] = { best_mbmode.ref_frame[0],
                                          best_mbmode.ref_frame[1] };
     int comp_pred_mode = refs[1] > INTRA_FRAME;
+    VPX_ASSUME(refs[0] >= LAST_FRAME && refs[0] < MAX_REF_FRAMES);
+    VPX_ASSUME(refs[1] >= NO_REF_FRAME && refs[1] < MAX_REF_FRAMES);
 
     if (frame_mv[NEARESTMV][refs[0]].as_int == best_mbmode.mv[0].as_int &&
         ((comp_pred_mode &&
