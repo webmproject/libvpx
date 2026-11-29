@@ -1085,10 +1085,12 @@ static void dealloc_compressor_data(VP9_COMP *cpi) {
   vp9_lookahead_destroy(cpi->lookahead);
 
   vpx_free(cpi->tile_tok[0][0]);
-  cpi->tile_tok[0][0] = 0;
+  cpi->tile_tok[0][0] = NULL;
+  cpi->tile_tok_alloc = 0;
 
   vpx_free(cpi->tplist[0][0]);
   cpi->tplist[0][0] = NULL;
+  cpi->tplist_alloc = 0;
 
   vp9_free_pc_tree(&cpi->td);
   vp9_free_film_recon_buf(&cpi->td);
@@ -1397,47 +1399,12 @@ static void alloc_context_buffers_ext(VP9_COMP *cpi) {
 
 static void alloc_compressor_data(VP9_COMP *cpi) {
   VP9_COMMON *cm = &cpi->common;
-  int sb_rows;
-
   if (vp9_alloc_context_buffers(cm, cm->width, cm->height)) {
     vpx_internal_error(&cm->error, VPX_CODEC_MEM_ERROR,
                        "Failed to allocate context buffers");
   }
 
   alloc_context_buffers_ext(cpi);
-
-  vpx_free(cpi->tile_tok[0][0]);
-  cpi->tile_tok[0][0] = NULL;
-
-  {
-    int64_t tokens = get_token_alloc(cm->mb_rows, cm->mb_cols);
-#if INT64_MAX > SIZE_MAX
-    if ((uint64_t)tokens > SIZE_MAX) {
-      vpx_internal_error(
-          &cm->error, VPX_CODEC_MEM_ERROR,
-          "Size of cpi->tile_tok[0][0] can't be represented in size_t");
-    }
-#endif
-    // The token buffer is sized for the worst case, but only the
-    // [start, start + count) range of each superblock row that was written
-    // during tokenization is ever read back by the bitstream packer. Allocate
-    // it without zeroing so that the pages a frame does not use are never
-    // touched, which keeps them out of the resident set.
-    {
-      const size_t tok_size = (size_t)tokens * sizeof(*cpi->tile_tok[0][0]);
-      if (tok_size / sizeof(*cpi->tile_tok[0][0]) != (size_t)tokens) {
-        vpx_internal_error(&cm->error, VPX_CODEC_MEM_ERROR,
-                           "Size of cpi->tile_tok[0][0] overflows size_t");
-      }
-      CHECK_MEM_ERROR(&cm->error, cpi->tile_tok[0][0], vpx_malloc(tok_size));
-    }
-  }
-
-  sb_rows = mi_cols_aligned_to_sb(cm->mi_rows) >> MI_BLOCK_SIZE_LOG2;
-  vpx_free(cpi->tplist[0][0]);
-  CHECK_MEM_ERROR(
-      &cm->error, cpi->tplist[0][0],
-      vpx_calloc(sb_rows * 4 * (1 << 6), sizeof(*cpi->tplist[0][0])));
 
   vp9_setup_pc_tree(&cpi->common, &cpi->td);
 
@@ -2560,13 +2527,6 @@ VP9_COMP *vp9_create_compressor(const VP9EncoderConfig *oxcf,
   CHECK_MEM_ERROR(&cm->error, cpi->nmvsadcosts_hp[1],
                   vpx_calloc(MV_VALS, sizeof(*cpi->nmvsadcosts_hp[1])));
 
-  for (i = 0; i < (sizeof(cpi->mbgraph_stats) / sizeof(cpi->mbgraph_stats[0]));
-       i++) {
-    CHECK_MEM_ERROR(
-        &cm->error, cpi->mbgraph_stats[i].mb_stats,
-        vpx_calloc(cm->MBs * sizeof(*cpi->mbgraph_stats[i].mb_stats), 1));
-  }
-
   cpi->refresh_alt_ref_frame = 0;
   cpi->b_calculate_psnr = CONFIG_INTERNAL_STATS;
 
@@ -2936,7 +2896,9 @@ void vp9_remove_compressor(VP9_COMP *cpi) {
   for (i = 0; i < sizeof(cpi->mbgraph_stats) / sizeof(cpi->mbgraph_stats[0]);
        ++i) {
     vpx_free(cpi->mbgraph_stats[i].mb_stats);
+    cpi->mbgraph_stats[i].mb_stats = NULL;
   }
+  cpi->mbgraph_stats_mbs = 0;
 
   vp9_extrc_delete(&cpi->ext_ratectrl);
 

@@ -5414,9 +5414,12 @@ void vp9_init_tile_data(VP9_COMP *cpi) {
   VP9_COMMON *const cm = &cpi->common;
   const int tile_cols = 1 << cm->log2_tile_cols;
   const int tile_rows = 1 << cm->log2_tile_rows;
+  // Pass 1 (!use_svc) only computes tile_info without tokenizing, so skip
+  // tile_tok/tplist allocation and NULL + offset arithmetic on those calls.
+  const int need_tokens = (cpi->oxcf.pass != 1 || cpi->use_svc);
   int tile_col, tile_row;
-  TOKENEXTRA *pre_tok = cpi->tile_tok[0][0];
-  TOKENLIST *tplist = cpi->tplist[0][0];
+  TOKENEXTRA *pre_tok = NULL;
+  TOKENLIST *tplist = NULL;
   int64_t tile_tok = 0;
   int tplist_count = 0;
 
@@ -5452,6 +5455,60 @@ void vp9_init_tile_data(VP9_COMP *cpi) {
       }
   }
 
+  if (need_tokens) {
+    const int64_t needed_tokens = get_token_alloc(
+        cm->mb_rows, cm->mb_cols, cm->subsampling_x, cm->subsampling_y);
+    const int sb_rows =
+        mi_cols_aligned_to_sb(cm->mi_rows) >> MI_BLOCK_SIZE_LOG2;
+    const int needed_tplist = sb_rows * tile_cols;
+
+    if (cpi->tile_tok[0][0] == NULL || cpi->tile_tok_alloc < needed_tokens) {
+      size_t tok_size;
+      vpx_free(cpi->tile_tok[0][0]);
+      cpi->tile_tok[0][0] = NULL;
+      cpi->tile_tok_alloc = 0;
+#if INT64_MAX > SIZE_MAX
+      if ((uint64_t)needed_tokens > SIZE_MAX) {
+        vpx_internal_error(
+            &cm->error, VPX_CODEC_MEM_ERROR,
+            "Size of cpi->tile_tok[0][0] can't be represented in size_t");
+      }
+#endif
+      // The token buffer is sized for the worst case, but only the
+      // [start, start + count) range of each superblock row that was written
+      // during tokenization is ever read back by the bitstream packer. Allocate
+      // it without zeroing so that the pages a frame does not use are never
+      // touched, which keeps them out of the resident set.
+      tok_size = (size_t)needed_tokens * sizeof(*cpi->tile_tok[0][0]);
+      if (tok_size / sizeof(*cpi->tile_tok[0][0]) != (size_t)needed_tokens) {
+        vpx_internal_error(&cm->error, VPX_CODEC_MEM_ERROR,
+                           "Size of cpi->tile_tok[0][0] overflows size_t");
+      }
+      CHECK_MEM_ERROR(&cm->error, cpi->tile_tok[0][0], vpx_malloc(tok_size));
+      cpi->tile_tok_alloc = needed_tokens;
+    }
+
+    if (cpi->tplist[0][0] == NULL || cpi->tplist_alloc < needed_tplist) {
+      vpx_free(cpi->tplist[0][0]);
+      cpi->tplist[0][0] = NULL;
+      cpi->tplist_alloc = 0;
+      CHECK_MEM_ERROR(
+          &cm->error, cpi->tplist[0][0],
+          vpx_calloc((size_t)needed_tplist, sizeof(*cpi->tplist[0][0])));
+      cpi->tplist_alloc = needed_tplist;
+    }
+
+    pre_tok = cpi->tile_tok[0][0];
+    tplist = cpi->tplist[0][0];
+  } else {
+    vpx_free(cpi->tile_tok[0][0]);
+    cpi->tile_tok[0][0] = NULL;
+    cpi->tile_tok_alloc = 0;
+    vpx_free(cpi->tplist[0][0]);
+    cpi->tplist[0][0] = NULL;
+    cpi->tplist_alloc = 0;
+  }
+
   for (tile_row = 0; tile_row < tile_rows; ++tile_row) {
     for (tile_col = 0; tile_col < tile_cols; ++tile_col) {
       TileDataEnc *this_tile = &cpi->tile_data[tile_row * tile_cols + tile_col];
@@ -5461,13 +5518,19 @@ void vp9_init_tile_data(VP9_COMP *cpi) {
       }
       vp9_tile_init(tile_info, cm, tile_row, tile_col);
 
-      cpi->tile_tok[tile_row][tile_col] = pre_tok + tile_tok;
-      pre_tok = cpi->tile_tok[tile_row][tile_col];
-      tile_tok = allocated_tokens(*tile_info);
+      if (need_tokens) {
+        cpi->tile_tok[tile_row][tile_col] = pre_tok + tile_tok;
+        pre_tok = cpi->tile_tok[tile_row][tile_col];
+        tile_tok =
+            allocated_tokens(*tile_info, cm->subsampling_x, cm->subsampling_y);
 
-      cpi->tplist[tile_row][tile_col] = tplist + tplist_count;
-      tplist = cpi->tplist[tile_row][tile_col];
-      tplist_count = get_num_vert_units(*tile_info, MI_BLOCK_SIZE_LOG2);
+        cpi->tplist[tile_row][tile_col] = tplist + tplist_count;
+        tplist = cpi->tplist[tile_row][tile_col];
+        tplist_count = get_num_vert_units(*tile_info, MI_BLOCK_SIZE_LOG2);
+      } else {
+        cpi->tile_tok[tile_row][tile_col] = NULL;
+        cpi->tplist[tile_row][tile_col] = NULL;
+      }
     }
   }
 }
@@ -5485,6 +5548,7 @@ void vp9_encode_sb_row(VP9_COMP *cpi, ThreadData *td, int tile_row,
   tile_sb_row = mi_cols_aligned_to_sb(mi_row - tile_info->mi_row_start) >>
                 MI_BLOCK_SIZE_LOG2;
   get_start_tok(cpi, tile_row, tile_col, mi_row, &tok);
+  assert(cpi->tplist[tile_row][tile_col] != NULL);
   cpi->tplist[tile_row][tile_col][tile_sb_row].start = tok;
 
 #if CONFIG_REALTIME_ONLY
@@ -5502,7 +5566,8 @@ void vp9_encode_sb_row(VP9_COMP *cpi, ThreadData *td, int tile_row,
       (unsigned int)(cpi->tplist[tile_row][tile_col][tile_sb_row].stop -
                      cpi->tplist[tile_row][tile_col][tile_sb_row].start);
   assert(tok - cpi->tplist[tile_row][tile_col][tile_sb_row].start <=
-         get_token_alloc(MI_BLOCK_SIZE >> 1, tile_mb_cols));
+         get_token_alloc(MI_BLOCK_SIZE >> 1, tile_mb_cols, cm->subsampling_x,
+                         cm->subsampling_y));
 
   (void)tile_mb_cols;
 }

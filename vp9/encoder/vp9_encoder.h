@@ -675,7 +675,9 @@ typedef struct VP9_COMP {
   YV12_BUFFER_CONFIG last_frame_uf;
 
   TOKENEXTRA *tile_tok[4][1 << 6];
+  int64_t tile_tok_alloc;
   TOKENLIST *tplist[4][1 << 6];
+  int tplist_alloc;
 
   // Ambient reconstruction err target for force key frames
   int64_t ambient_err;
@@ -702,6 +704,7 @@ typedef struct VP9_COMP {
   struct vpx_codec_pkt_list *output_pkt_list;
 
   MBGRAPH_FRAME_STATS mbgraph_stats[MAX_LAG_BUFFERS];
+  int mbgraph_stats_mbs;
   int mbgraph_n_frames;  // number of frames filled in the above
   int static_mb_pct;     // % forced skip mbs by segmentation
   int ref_frame_flags;
@@ -1088,28 +1091,34 @@ static INLINE YV12_BUFFER_CONFIG *get_ref_frame_buffer(
                                 : NULL;
 }
 
-static INLINE int64_t get_token_alloc(int mb_rows, int mb_cols) {
+static INLINE int64_t get_token_alloc(int mb_rows, int mb_cols,
+                                      int subsampling_x, int subsampling_y) {
   // TODO(JBB): double check we can't exceed this token count if we have a
   // 32x32 transform crossing a boundary at a multiple of 16.
-  // mb_rows, cols are in units of 16 pixels. We assume 3 planes all at full
-  // resolution. We assume up to 1 token per pixel, and then allow
-  // a head room of 4.
+  // mb_rows, cols are in units of 16 pixels. We assume 3 planes, with chroma
+  // planes subsampled by subsampling_x and subsampling_y. We assume up to
+  // 1 token per pixel, and then allow a head room of 4.
 
   // Use aligned mb_rows and mb_cols to better align with actual token sizes.
   const int aligned_mb_rows =
       ALIGN_POWER_OF_TWO(mb_rows, MI_BLOCK_SIZE_LOG2 - 1);
   const int aligned_mb_cols =
       ALIGN_POWER_OF_TWO(mb_cols, MI_BLOCK_SIZE_LOG2 - 1);
-  return (int64_t)aligned_mb_rows * aligned_mb_cols * (16 * 16 * 3 + 4);
+  assert(subsampling_x >= 0 && subsampling_x <= 1);
+  assert(subsampling_y >= 0 && subsampling_y <= 1);
+  return (int64_t)aligned_mb_rows * aligned_mb_cols *
+         (16 * 16 + 2 * (16 * 16 >> (subsampling_x + subsampling_y)) + 4);
 }
 
 // Get the allocated token size for a tile. It does the same calculation as in
 // the frame token allocation.
-static INLINE int64_t allocated_tokens(TileInfo tile) {
+static INLINE int64_t allocated_tokens(TileInfo tile, int subsampling_x,
+                                       int subsampling_y) {
   int tile_mb_rows = (tile.mi_row_end - tile.mi_row_start + 1) >> 1;
   int tile_mb_cols = (tile.mi_col_end - tile.mi_col_start + 1) >> 1;
 
-  return get_token_alloc(tile_mb_rows, tile_mb_cols);
+  return get_token_alloc(tile_mb_rows, tile_mb_cols, subsampling_x,
+                         subsampling_y);
 }
 
 static INLINE void get_start_tok(VP9_COMP *cpi, int tile_row, int tile_col,
@@ -1122,8 +1131,9 @@ static INLINE void get_start_tok(VP9_COMP *cpi, int tile_row, int tile_col,
   int tile_mb_cols = (tile_info->mi_col_end - tile_info->mi_col_start + 1) >> 1;
   const int mb_row = (mi_row - tile_info->mi_row_start) >> 1;
 
-  *tok =
-      cpi->tile_tok[tile_row][tile_col] + get_token_alloc(mb_row, tile_mb_cols);
+  *tok = cpi->tile_tok[tile_row][tile_col] +
+         get_token_alloc(mb_row, tile_mb_cols, cm->subsampling_x,
+                         cm->subsampling_y);
 }
 
 int64_t vp9_get_y_sse(const YV12_BUFFER_CONFIG *a, const YV12_BUFFER_CONFIG *b);

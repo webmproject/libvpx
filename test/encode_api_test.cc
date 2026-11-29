@@ -3735,8 +3735,14 @@ TEST(EncodeAPI, LargeDimensionsTokenAllocOverflow) {
   // 1668 * 1668 * 772 = 2147876928, which is > INT_MAX.
   // To get aligned MBs of 1668, we need input MBs in range (1664, 1668].
   // 1665 is chosen as the smallest integer in this range.
-  int64_t tokens = get_token_alloc(1665, 1665);
+  int64_t tokens = get_token_alloc(1665, 1665, 0, 0);
   EXPECT_EQ(tokens, (int64_t)1668 * 1668 * (16 * 16 * 3 + 4));
+  EXPECT_EQ(get_token_alloc(1665, 1665, 1, 0),
+            (int64_t)1668 * 1668 * (16 * 16 + 2 * 128 + 4));
+  EXPECT_EQ(get_token_alloc(1665, 1665, 0, 1),
+            (int64_t)1668 * 1668 * (16 * 16 + 2 * 128 + 4));
+  EXPECT_EQ(get_token_alloc(1665, 1665, 1, 1),
+            (int64_t)1668 * 1668 * (16 * 16 + 2 * 64 + 4));
 }
 
 // 4 spatial layers, 1 temporal, speed 1 and 0 for spatial_layer = 0, 1,

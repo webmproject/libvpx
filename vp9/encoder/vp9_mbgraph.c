@@ -361,6 +361,20 @@ void vp9_update_mbgraph_stats(VP9_COMP *cpi) {
 
   if (n_frames > MAX_LAG_BUFFERS) n_frames = MAX_LAG_BUFFERS;
 
+  if (cpi->mbgraph_stats_mbs < cm->MBs) {
+    for (i = 0; i < MAX_LAG_BUFFERS; i++) {
+      vpx_free(cpi->mbgraph_stats[i].mb_stats);
+      cpi->mbgraph_stats[i].mb_stats = NULL;
+    }
+    cpi->mbgraph_stats_mbs = 0;
+    for (i = 0; i < MAX_LAG_BUFFERS; i++) {
+      CHECK_MEM_ERROR(
+          &cm->error, cpi->mbgraph_stats[i].mb_stats,
+          vpx_calloc(cm->MBs, sizeof(*cpi->mbgraph_stats[i].mb_stats)));
+    }
+    cpi->mbgraph_stats_mbs = cm->MBs;
+  }
+
   cpi->mbgraph_n_frames = n_frames;
   for (i = 0; i < n_frames; i++) {
     MBGRAPH_FRAME_STATS *frame_stats = &cpi->mbgraph_stats[i];
