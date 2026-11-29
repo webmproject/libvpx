@@ -2052,6 +2052,81 @@ int vp9_prepare_nb_full_mvs(const MotionField *motion_field, int mi_row,
 }
 #endif  // CONFIG_NON_GREEDY_MV
 
+static INLINE int min4_int(int a, int b, int c, int d) {
+  const int m01 = VPXMIN(a, b);
+  const int m23 = VPXMIN(c, d);
+  return VPXMIN(m01, m23);
+}
+
+static INLINE int min_diamond_comp_cost(int dr, int dc, int r_lo, int r_hi,
+                                        int c_lo, int c_hi,
+                                        int *const comp_cost[2],
+                                        int *min_comp_diag) {
+  const int *const cost0 = comp_cost[0];
+  const int *const cost1 = comp_cost[1];
+  int rc_min, cc_min, c0, c1;
+  assert(dr >= -MV_MAX && dr < MV_MAX);
+  assert(dc >= -MV_MAX && dc < MV_MAX);
+  assert(dr + r_lo >= -MV_MAX && dr + r_lo < MV_MAX);
+  assert(dr + r_hi >= -MV_MAX && dr + r_hi < MV_MAX);
+  assert(dc + c_lo >= -MV_MAX && dc + c_lo < MV_MAX);
+  assert(dc + c_hi >= -MV_MAX && dc + c_hi < MV_MAX);
+  rc_min = VPXMIN(cost0[dr + r_lo], cost0[dr + r_hi]);
+  cc_min = VPXMIN(cost1[dc + c_lo], cost1[dc + c_hi]);
+  c0 = rc_min + cost1[dc];
+  c1 = cost0[dr] + cc_min;
+  if (min_comp_diag) *min_comp_diag = rc_min + cc_min;
+  return VPXMIN(c0, c1);
+}
+
+static INLINE unsigned int compute_sad_thresh(unsigned int bestsad,
+                                              int min_joint_cost, int min_comp,
+                                              int sad_per_bit) {
+  unsigned int min_err_cost;
+  assert(sad_per_bit >= 0);
+  assert(min_joint_cost + min_comp >= 0);
+  min_err_cost = ROUND_POWER_OF_TWO(
+      (unsigned int)(min_joint_cost + min_comp) * sad_per_bit,
+      VP9_PROB_COST_SHIFT);
+  // Safe lower bound: sad >= sad_thresh guarantees sad + mv_cost >= bestsad.
+  return bestsad > min_err_cost ? bestsad - min_err_cost : 0;
+}
+
+static INLINE void select_best4_sad(const unsigned int s[4], int base_idx,
+                                    unsigned int *bestsad, int *best_site) {
+  const int c01 = s[1] < s[0];
+  const unsigned int m01 = c01 ? s[1] : s[0];
+  const int c23 = s[3] < s[2];
+  const unsigned int m23 = c23 ? s[3] : s[2];
+  const int c = m23 < m01;
+  const unsigned int m = c ? m23 : m01;
+  const int idx = c ? (c23 ? 3 : 2) : (c01 ? 1 : 0);
+  if (m < *bestsad) {
+    *bestsad = m;
+    *best_site = base_idx + idx;
+  }
+}
+
+static INLINE void update_best4_sad(const unsigned int sad[4],
+                                    unsigned int sad_thresh, int dr, int dc,
+                                    const MV *offsets, int base_idx,
+                                    const int *joint_cost,
+                                    int *const comp_cost[2], int sadpb,
+                                    unsigned int *bestsad, int *best_site) {
+  const unsigned int m01 = VPXMIN(sad[0], sad[1]);
+  const unsigned int m23 = VPXMIN(sad[2], sad[3]);
+  if (VPXMIN(m01, m23) < sad_thresh) {
+    unsigned int costed[4];
+    int t;
+    for (t = 0; t < 4; ++t) {
+      costed[t] =
+          sad[t] + mvsad_err_cost_diff(dr + offsets[t].row, dc + offsets[t].col,
+                                       joint_cost, comp_cost, sadpb);
+    }
+    select_best4_sad(costed, base_idx, bestsad, best_site);
+  }
+}
+
 int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
                              MV *ref_mv, uint32_t start_mv_sad, MV *best_mv,
                              int search_param, int sad_per_bit, int *num00,
@@ -2065,6 +2140,9 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
   const uint8_t *in_what;
   const int in_what_stride = xd->plane[0].pre[0].stride;
   const uint8_t *best_address;
+  const int min_joint_cost =
+      min4_int(x->nmvjointsadcost[0], x->nmvjointsadcost[1],
+               x->nmvjointsadcost[2], x->nmvjointsadcost[3]);
 
   unsigned int bestsad = start_mv_sad;
   int best_site = -1;
@@ -2094,6 +2172,22 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
   in_what = xd->plane[0].pre[0].buf + ref_row * in_what_stride + ref_col;
   best_address = in_what;
 
+#ifndef NDEBUG
+  if (tot_steps > 0) {
+    assert(cfg->searches_per_step == 4 || cfg->searches_per_step == 8);
+    for (step = 0; step < tot_steps; step++) {
+      const int base = step * cfg->searches_per_step;
+      assert(ss_mv[base].col == 0 && ss_mv[base + 1].col == 0 &&
+             ss_mv[base + 2].row == 0 && ss_mv[base + 3].row == 0);
+      // 8-site NSTEP places {r0, r1} x {c2, c3} diagonals at [base+4..base+7].
+      for (j = 4; j < cfg->searches_per_step; ++j) {
+        assert(ss_mv[base + j].row == ss_mv[base + ((j - 4) >> 1)].row &&
+               ss_mv[base + j].col == ss_mv[base + 2 + ((j - 4) & 1)].col);
+      }
+    }
+  }
+#endif
+
   i = 0;
 
   for (step = 0; step < tot_steps; step++) {
@@ -2111,27 +2205,27 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
     // for validity..
     if (all_in) {
       unsigned int sad_array[4];
+      const int dr = best_mv->row - fcenter_mv.row;
+      const int dc = best_mv->col - fcenter_mv.col;
+      int min_comps[2];
+
+      min_comps[0] = min_diamond_comp_cost(
+          dr, dc, ss_mv[i].row, ss_mv[i + 1].row, ss_mv[i + 2].col,
+          ss_mv[i + 3].col, x->nmvsadcost, &min_comps[1]);
 
       for (j = 0; j < cfg->searches_per_step; j += 4) {
         unsigned char const *block_offset[4];
+        const unsigned int sad_thresh = compute_sad_thresh(
+            bestsad, min_joint_cost, min_comps[j >> 2], sad_per_bit);
 
         for (t = 0; t < 4; t++) block_offset[t] = ss_os[i + t] + best_address;
 
         sad_fn_ptr->sdx4df(what, what_stride, block_offset, in_what_stride,
                            sad_array);
-
-        for (t = 0; t < 4; t++, i++) {
-          if (sad_array[t] < bestsad) {
-            const MV this_mv = { best_mv->row + ss_mv[i].row,
-                                 best_mv->col + ss_mv[i].col };
-            sad_array[t] +=
-                mvsad_err_cost(x, &this_mv, &fcenter_mv, sad_per_bit);
-            if (sad_array[t] < bestsad) {
-              bestsad = sad_array[t];
-              best_site = i;
-            }
-          }
-        }
+        update_best4_sad(sad_array, sad_thresh, dr, dc, &ss_mv[i], i,
+                         x->nmvjointsadcost, x->nmvsadcost, sad_per_bit,
+                         &bestsad, &best_site);
+        i += 4;
       }
     } else {
       for (j = 0; j < cfg->searches_per_step; j++) {
@@ -2756,6 +2850,9 @@ int vp9_refining_search_sad(const MACROBLOCK *x, MV *ref_mv, int error_per_bit,
   const MV neighbors[4] = { { -1, 0 }, { 0, -1 }, { 0, 1 }, { 1, 0 } };
   const struct buf_2d *const what = &x->plane[0].src;
   const struct buf_2d *const in_what = &xd->plane[0].pre[0];
+  const int min_joint_cost =
+      min4_int(x->nmvjointsadcost[0], x->nmvjointsadcost[1],
+               x->nmvjointsadcost[2], x->nmvjointsadcost[3]);
   const MV fcenter_mv = { center_mv->row >> 3, center_mv->col >> 3 };
   const uint8_t *best_address = get_buf_from_mv(in_what, ref_mv);
   unsigned int best_sad =
@@ -2775,21 +2872,18 @@ int vp9_refining_search_sad(const MACROBLOCK *x, MV *ref_mv, int error_per_bit,
       const uint8_t *const positions[4] = { best_address - in_what->stride,
                                             best_address - 1, best_address + 1,
                                             best_address + in_what->stride };
+      const int dr = ref_mv->row - fcenter_mv.row;
+      const int dc = ref_mv->col - fcenter_mv.col;
+      const int min_comp =
+          min_diamond_comp_cost(dr, dc, -1, 1, -1, 1, x->nmvsadcost, NULL);
+      const unsigned int sad_thresh =
+          compute_sad_thresh(best_sad, min_joint_cost, min_comp, error_per_bit);
 
       sad_fn_ptr->sdx4df(what->buf, what->stride, positions, in_what->stride,
                          sads);
-
-      for (j = 0; j < 4; ++j) {
-        if (sads[j] < best_sad) {
-          const MV mv = { ref_mv->row + neighbors[j].row,
-                          ref_mv->col + neighbors[j].col };
-          sads[j] += mvsad_err_cost(x, &mv, &fcenter_mv, error_per_bit);
-          if (sads[j] < best_sad) {
-            best_sad = sads[j];
-            best_site = j;
-          }
-        }
-      }
+      update_best4_sad(sads, sad_thresh, dr, dc, neighbors, 0,
+                       x->nmvjointsadcost, x->nmvsadcost, error_per_bit,
+                       &best_sad, &best_site);
     } else {
       for (j = 0; j < 4; ++j) {
         const MV mv = { ref_mv->row + neighbors[j].row,

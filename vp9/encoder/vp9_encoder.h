@@ -1244,14 +1244,28 @@ static INLINE int mv_cost(const MV *mv, const int *joint_cost,
          comp_cost[1][mv->col];
 }
 
+static INLINE unsigned int mvsad_err_cost_diff(int dr, int dc,
+                                               const int *joint_cost,
+                                               int *const comp_cost[2],
+                                               int sad_per_bit) {
+  MV diff;
+  int cost;
+  assert(dr >= -MV_MAX && dr < MV_MAX);
+  assert(dc >= -MV_MAX && dc < MV_MAX);
+  assert(sad_per_bit >= 0);
+  diff.row = (int16_t)dr;
+  diff.col = (int16_t)dc;
+  cost = mv_cost(&diff, joint_cost, comp_cost);
+  assert(cost >= 0);
+  return ROUND_POWER_OF_TWO((unsigned int)cost * sad_per_bit,
+                            VP9_PROB_COST_SHIFT);
+}
+
 static INLINE int mvsad_err_cost(const MACROBLOCK *x, const MV *mv,
                                  const MV *ref, int sad_per_bit) {
-  MV diff;
-  diff.row = mv->row - ref->row;
-  diff.col = mv->col - ref->col;
-  return ROUND_POWER_OF_TWO(
-      (unsigned)mv_cost(&diff, x->nmvjointsadcost, x->nmvsadcost) * sad_per_bit,
-      VP9_PROB_COST_SHIFT);
+  return (int)mvsad_err_cost_diff(mv->row - ref->row, mv->col - ref->col,
+                                  x->nmvjointsadcost, x->nmvsadcost,
+                                  sad_per_bit);
 }
 
 static INLINE uint32_t get_start_mv_sad(const MACROBLOCK *x, const MV *mvp_full,
