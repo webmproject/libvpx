@@ -21,7 +21,7 @@ TEST(VP9Scan, DefaultScanOrderValuesInBound) {
   for (int tx_size = 0; tx_size < TX_SIZES; ++tx_size) {
     const ScanOrder &scan_order = vp9_default_scan_orders[tx_size];
     for (int i = 0; i < kNumValues[tx_size]; ++i) {
-      EXPECT_LE(scan_order.scan[i], MAX_SCAN_VALUE)
+      EXPECT_LT(scan_order.scan[i], MAX_SCAN_VALUE)
           << "vp9_default_scan_orders[" << tx_size << "].scan[" << i << "]";
       EXPECT_GE(scan_order.scan[i], 0)
           << "vp9_default_scan_orders[" << tx_size << "].scan[" << i << "]";
@@ -38,7 +38,7 @@ TEST(VP9Scan, ScanOrderValuesInBound) {
     for (int tx_type = 0; tx_type < TX_TYPES; ++tx_type) {
       const ScanOrder &scan_order = vp9_scan_orders[tx_size][tx_type];
       for (int i = 0; i < kNumValues[tx_size]; ++i) {
-        EXPECT_LE(scan_order.scan[i], MAX_SCAN_VALUE)
+        EXPECT_LT(scan_order.scan[i], MAX_SCAN_VALUE)
             << "vp9_scan_orders[" << tx_size << "][" << tx_type << "].scan["
             << i << "]";
         EXPECT_GE(scan_order.scan[i], 0)

@@ -13,6 +13,7 @@
 
 #include "vpx/vpx_integer.h"
 #include "vpx_dsp/prob.h"
+#include "vpx_ports/compiler_attributes.h"
 
 #include "vp9/common/vp9_common.h"
 #include "vp9/common/vp9_enums.h"
@@ -44,6 +45,11 @@ extern "C" {
 
 #define MAX_ENERGY_CLASS 5
 DECLARE_ALIGNED(16, extern const uint8_t, vp9_pt_energy_class[ENTROPY_TOKENS]);
+
+// This is verified by test/vp9_entropy_test.cc.
+#define ASSUME_VALID_ENERGY_CLASS(i) \
+  VPX_ASSUME(0 <= (i) && (i) <= MAX_ENERGY_CLASS)
+#define ASSUME_VALID_TOKEN(i) VPX_ASSUME(0 <= (i) && (i) <= MAX_TOKEN)
 
 #define CAT1_MIN_VAL 5
 #define CAT2_MIN_VAL 7

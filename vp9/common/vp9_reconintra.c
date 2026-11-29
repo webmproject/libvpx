@@ -15,6 +15,7 @@
 #include "vpx_dsp/vpx_dsp_common.h"
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 #include "vpx_mem/vpx_mem.h"
+#include "vpx_ports/compiler_attributes.h"
 #include "vpx_ports/mem.h"
 #include "vpx_ports/vpx_once.h"
 
@@ -121,14 +122,20 @@ static void build_intra_predictors_high(
   DECLARE_ALIGNED(16, uint16_t, above_data[64 + 16]);
   uint16_t *above_row = above_data + 16;
   const uint16_t *const_above_row = above_row;
-  const int bs = 4 << tx_size;
   int frame_width, frame_height;
   int x0, y0;
+  int base = 128 << (bd - 8);
+
+  VPX_ASSUME(mode < INTRA_MODES);
+  VPX_ASSUME(tx_size < TX_SIZES);
+  VPX_ASSUME(up_available >= 0 && up_available <= 1);
+  VPX_ASSUME(left_available >= 0 && left_available <= 1);
+  VPX_ASSUME(plane >= 0 && plane < MAX_MB_PLANE);
+  const int bs = 4 << tx_size;
   const struct macroblockd_plane *const pd = &xd->plane[plane];
   const int need_left = extend_modes[mode] & NEED_LEFT;
   const int need_above = extend_modes[mode] & NEED_ABOVE;
   const int need_aboveright = extend_modes[mode] & NEED_ABOVERIGHT;
-  int base = 128 << (bd - 8);
   // 127 127 127 .. 127 127 127 127 127 127
   // 129  A   B  ..  Y   Z
   // 129  C   D  ..  W   X
@@ -271,9 +278,15 @@ static void build_intra_predictors(const MACROBLOCKD *xd, const uint8_t *ref,
   DECLARE_ALIGNED(16, uint8_t, above_data[64 + 16]);
   uint8_t *above_row = above_data + 16;
   const uint8_t *const_above_row = above_row;
-  const int bs = 4 << tx_size;
   int frame_width, frame_height;
   int x0, y0;
+
+  VPX_ASSUME(mode < INTRA_MODES);
+  VPX_ASSUME(tx_size < TX_SIZES);
+  VPX_ASSUME(up_available >= 0 && up_available <= 1);
+  VPX_ASSUME(left_available >= 0 && left_available <= 1);
+  VPX_ASSUME(plane >= 0 && plane < MAX_MB_PLANE);
+  const int bs = 4 << tx_size;
   const struct macroblockd_plane *const pd = &xd->plane[plane];
 
   // 127 127 127 .. 127 127 127 127 127 127

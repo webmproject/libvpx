@@ -11,6 +11,8 @@
 #ifndef VPX_VPX_PORTS_COMPILER_ATTRIBUTES_H_
 #define VPX_VPX_PORTS_COMPILER_ATTRIBUTES_H_
 
+#include <assert.h>
+
 #if !defined(__has_feature)
 #define __has_feature(x) 0
 #endif  // !defined(__has_feature)
@@ -18,6 +20,10 @@
 #if !defined(__has_attribute)
 #define __has_attribute(x) 0
 #endif  // !defined(__has_attribute)
+
+#if !defined(__has_builtin)
+#define __has_builtin(x) 0
+#endif  // !defined(__has_builtin)
 
 //------------------------------------------------------------------------------
 // Sanitizer attributes.
@@ -76,5 +82,22 @@
 #else
 #define VPX_UNINITIALIZED
 #endif  // __has_attribute(uninitialized)
+
+//------------------------------------------------------------------------------
+// Optimizer hints.
+
+// Informs the compiler that |cond| is always true so bounds checks and
+// unreachable branches can be eliminated under Clang NDEBUG. |cond| must have
+// no side effects (evaluated in debug builds, unevaluated under NDEBUG) and
+// must hold for all inputs including corrupt bitstreams; violating it under
+// Clang NDEBUG is undefined behavior.
+#if !defined(NDEBUG)
+#define VPX_ASSUME(cond) assert(cond)
+#elif defined(__clang__) && __has_builtin(__builtin_assume) && \
+    !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+#define VPX_ASSUME(cond) __builtin_assume(cond)
+#else
+#define VPX_ASSUME(cond) ((void)sizeof(!(cond)))
+#endif
 
 #endif  // VPX_VPX_PORTS_COMPILER_ATTRIBUTES_H_

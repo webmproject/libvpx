@@ -14,6 +14,7 @@
 #include "./vpx_config.h"
 
 #include "vpx_dsp/vpx_dsp_common.h"
+#include "vpx_ports/compiler_attributes.h"
 #include "vpx_ports/mem.h"
 #include "vpx_scale/yv12config.h"
 
@@ -97,7 +98,11 @@ typedef struct MODE_INFO {
 } MODE_INFO;
 
 static INLINE PREDICTION_MODE get_y_mode(const MODE_INFO *mi, int block) {
-  return mi->sb_type < BLOCK_8X8 ? mi->bmi[block].as_mode : mi->mode;
+  if (mi->sb_type < BLOCK_8X8) {
+    VPX_ASSUME(block >= 0 && block < 4);
+    return mi->bmi[block].as_mode;
+  }
+  return mi->mode;
 }
 
 static INLINE int is_inter_block(const MODE_INFO *mi) {
@@ -225,7 +230,10 @@ static INLINE TX_TYPE get_tx_type(PLANE_TYPE plane_type,
   if (plane_type != PLANE_TYPE_Y || xd->lossless || is_inter_block(mi))
     return DCT_DCT;
 
-  return intra_mode_to_tx_type_lookup[mi->mode];
+  VPX_ASSUME(mi->mode < INTRA_MODES);
+  const TX_TYPE tx_type = intra_mode_to_tx_type_lookup[mi->mode];
+  VPX_ASSUME(tx_type < TX_TYPES);
+  return tx_type;
 }
 
 static INLINE TX_TYPE get_tx_type_4x4(PLANE_TYPE plane_type,
@@ -235,22 +243,35 @@ static INLINE TX_TYPE get_tx_type_4x4(PLANE_TYPE plane_type,
   if (plane_type != PLANE_TYPE_Y || xd->lossless || is_inter_block(mi))
     return DCT_DCT;
 
-  return intra_mode_to_tx_type_lookup[get_y_mode(mi, ib)];
+  const PREDICTION_MODE mode = get_y_mode(mi, ib);
+  VPX_ASSUME(mode < INTRA_MODES);
+  const TX_TYPE tx_type = intra_mode_to_tx_type_lookup[mode];
+  VPX_ASSUME(tx_type < TX_TYPES);
+  return tx_type;
 }
 
 void vp9_setup_block_planes(MACROBLOCKD *xd, int ss_x, int ss_y);
 
 static INLINE TX_SIZE get_uv_tx_size(const MODE_INFO *mi,
                                      const struct macroblockd_plane *pd) {
+  VPX_ASSUME(mi->sb_type < BLOCK_SIZES);
+  VPX_ASSUME(mi->tx_size < TX_SIZES);
+  VPX_ASSUME(pd->subsampling_x >= 0 && pd->subsampling_x <= 1);
+  VPX_ASSUME(pd->subsampling_y >= 0 && pd->subsampling_y <= 1);
   assert(mi->sb_type < BLOCK_8X8 ||
          ss_size_lookup[mi->sb_type][pd->subsampling_x][pd->subsampling_y] !=
              BLOCK_INVALID);
-  return uv_txsize_lookup[mi->sb_type][mi->tx_size][pd->subsampling_x]
-                         [pd->subsampling_y];
+  const TX_SIZE uv_tx = uv_txsize_lookup[mi->sb_type][mi->tx_size]
+                                        [pd->subsampling_x][pd->subsampling_y];
+  VPX_ASSUME(uv_tx < TX_SIZES);
+  return uv_tx;
 }
 
 static INLINE BLOCK_SIZE
 get_plane_block_size(BLOCK_SIZE bsize, const struct macroblockd_plane *pd) {
+  VPX_ASSUME(bsize < BLOCK_SIZES);
+  VPX_ASSUME(pd->subsampling_x >= 0 && pd->subsampling_x <= 1);
+  VPX_ASSUME(pd->subsampling_y >= 0 && pd->subsampling_y <= 1);
   return ss_size_lookup[bsize][pd->subsampling_x][pd->subsampling_y];
 }
 

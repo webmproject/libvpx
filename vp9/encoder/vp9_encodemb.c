@@ -23,6 +23,7 @@
 #include "vpx_util/vpx_debug_util.h"
 #endif
 
+#include "vp9/common/vp9_entropy.h"
 #include "vp9/common/vp9_idct.h"
 #include "vp9/common/vp9_reconinter.h"
 #include "vp9/common/vp9_reconintra.h"
@@ -32,44 +33,6 @@
 #include "vp9/encoder/vp9_encoder.h"
 #include "vp9/encoder/vp9_rd.h"
 #include "vp9/encoder/vp9_tokenize.h"
-
-#if defined(NDEBUG)
-#if defined(__clang__) && defined(__has_builtin)
-#if __has_builtin(__builtin_assume)
-// This is verified by test/vp9_scan_test.cc
-#define ASSUME_VALID_SCAN_VALUE(i) \
-  __builtin_assume(0 <= i && i <= MAX_SCAN_VALUE)
-// This is verified by test/vp9_entropy_test.cc
-#define ASSUME_VALID_ENERGY_CLASS(i) \
-  __builtin_assume(0 <= i && i <= MAX_ENERGY_CLASS)
-#define ASSUME_VALID_TOKEN(i) __builtin_assume(0 <= i && i <= MAX_TOKEN)
-#else
-#define ASSUME_VALID_SCAN_VALUE(i) \
-  do {                             \
-  } while (0)
-#define ASSUME_VALID_ENERGY_CLASS(i) \
-  do {                               \
-  } while (0)
-#define ASSUME_VALID_TOKEN(i) \
-  do {                        \
-  } while (0)
-#endif
-#else
-#define ASSUME_VALID_SCAN_VALUE(i) \
-  do {                             \
-  } while (0)
-#define ASSUME_VALID_ENERGY_CLASS(i) \
-  do {                               \
-  } while (0)
-#define ASSUME_VALID_TOKEN(i) \
-  do {                        \
-  } while (0)
-#endif
-#else
-#define ASSUME_VALID_SCAN_VALUE(i) assert(0 <= i && i <= MAX_SCAN_VALUE)
-#define ASSUME_VALID_ENERGY_CLASS(i) assert(0 <= i && i <= MAX_ENERGY_CLASS)
-#define ASSUME_VALID_TOKEN(i) assert(0 <= i && i <= MAX_TOKEN)
-#endif
 
 struct optimize_ctx {
   ENTROPY_CONTEXT ta[MAX_MB_PLANE][16];
