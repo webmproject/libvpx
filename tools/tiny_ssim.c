@@ -118,7 +118,9 @@ static int open_input_file(const char *file_name, input_file_t *input, int w,
   if (memcmp(y4m_buf, "YUV4", 4) == 0) input->type = Y4M;
   switch (input->type) {
     case Y4M:
-      y4m_input_open(&input->y4m, input->file, y4m_buf, 4, 0);
+      if (y4m_input_open(&input->y4m, input->file, y4m_buf, 4, 0) < 0) {
+        return -1;
+      }
       input->w = input->y4m.pic_w;
       input->h = input->y4m.pic_h;
       input->bit_depth = input->y4m.bit_depth;
