@@ -3116,7 +3116,8 @@ static void scale_and_extend_frame(const YV12_BUFFER_CONFIG *src,
   const int is_arbitrary_scaling =
       (bd == 8 && (x_step_q4 > 64 || y_step_q4 > 64)) ||
       (bd >= 10 && (x_step_q4 > 32 || y_step_q4 > 32));
-  if (is_arbitrary_scaling) {
+  if (is_arbitrary_scaling || src->subsampling_x != dst->subsampling_x ||
+      src->subsampling_y != dst->subsampling_y) {
     vp9_scale_and_extend_frame_nonnormative(src, dst, bd);
     return;
   }
@@ -3129,33 +3130,37 @@ static void scale_and_extend_frame(const YV12_BUFFER_CONFIG *src,
   const InterpKernel *const kernel = vp9_filter_kernels[filter_type];
   int x, y, i;
 
+  assert(src->subsampling_x >= 0 && src->subsampling_x <= 1);
+  assert(src->subsampling_y >= 0 && src->subsampling_y <= 1);
+
   for (i = 0; i < MAX_MB_PLANE; ++i) {
-    const int factor = (i == 0 || i == 3 ? 1 : 2);
+    const int factor_x = (i == 0 || i == 3) ? 1 : (1 << src->subsampling_x);
+    const int factor_y = (i == 0 || i == 3) ? 1 : (1 << src->subsampling_y);
     const int src_stride = src_strides[i];
     const int dst_stride = dst_strides[i];
     for (y = 0; y < dst_h; y += 16) {
       const int y_q4 =
-          (int)((int64_t)y * (16 / factor) * src_h / dst_h + phase_scaler);
+          (int)((int64_t)y * (16 / factor_y) * src_h / dst_h + phase_scaler);
       for (x = 0; x < dst_w; x += 16) {
         const int x_q4 =
-            (int)((int64_t)x * (16 / factor) * src_w / dst_w + phase_scaler);
+            (int)((int64_t)x * (16 / factor_x) * src_w / dst_w + phase_scaler);
         const uint8_t *src_ptr =
             srcs[i] +
-            (ptrdiff_t)((int64_t)(y / factor) * src_h / dst_h) * src_stride +
-            (ptrdiff_t)((int64_t)(x / factor) * src_w / dst_w);
+            (ptrdiff_t)((int64_t)(y / factor_y) * src_h / dst_h) * src_stride +
+            (ptrdiff_t)((int64_t)(x / factor_x) * src_w / dst_w);
         uint8_t *dst_ptr =
-            dsts[i] + (ptrdiff_t)(y / factor) * dst_stride + (x / factor);
+            dsts[i] + (ptrdiff_t)(y / factor_y) * dst_stride + (x / factor_x);
 
         if (src->flags & YV12_FLAG_HIGHBITDEPTH) {
           vpx_highbd_convolve8(CONVERT_TO_SHORTPTR(src_ptr), src_stride,
                                CONVERT_TO_SHORTPTR(dst_ptr), dst_stride, kernel,
                                x_q4 & 0xf, 16 * src_w / dst_w, y_q4 & 0xf,
-                               16 * src_h / dst_h, 16 / factor, 16 / factor,
+                               16 * src_h / dst_h, 16 / factor_x, 16 / factor_y,
                                bd);
         } else {
           vpx_scaled_2d(src_ptr, src_stride, dst_ptr, dst_stride, kernel,
                         x_q4 & 0xf, 16 * src_w / dst_w, y_q4 & 0xf,
-                        16 * src_h / dst_h, 16 / factor, 16 / factor);
+                        16 * src_h / dst_h, 16 / factor_x, 16 / factor_y);
         }
       }
     }

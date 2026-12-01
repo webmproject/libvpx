@@ -6441,6 +6441,304 @@ TEST(EncodeAPI, Vp9HighbdResizeLargeWidthPhaseOverflow) {
   ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
 }
 #endif  // CONFIG_VP9_HIGHBITDEPTH
+
+#if CONFIG_VP9_DECODER
+TEST(EncodeAPI, Vp9SvcScaleSubsamplingChroma) {
+  struct Case {
+    vpx_img_fmt_t fmt;
+    vpx_bit_depth_t bit_depth;
+    unsigned int profile;
+  };
+  const Case cases[] = {
+    { VPX_IMG_FMT_I422, VPX_BITS_8, 1 },
+    { VPX_IMG_FMT_I440, VPX_BITS_8, 1 },
+    { VPX_IMG_FMT_I444, VPX_BITS_8, 1 },
+#if CONFIG_VP9_HIGHBITDEPTH
+    { VPX_IMG_FMT_I42216, VPX_BITS_10, 3 },
+    { VPX_IMG_FMT_I44016, VPX_BITS_10, 3 },
+    { VPX_IMG_FMT_I44416, VPX_BITS_10, 3 },
+    { VPX_IMG_FMT_I42216, VPX_BITS_12, 3 },
+    { VPX_IMG_FMT_I44016, VPX_BITS_12, 3 },
+    { VPX_IMG_FMT_I44416, VPX_BITS_12, 3 },
+#endif
+  };
+
+  const unsigned int src_w = 128;
+  const unsigned int src_h = 96;
+  // 5/8 scaling (80x60) exercises the general path in both
+  // vp9_scale_and_extend_frame_c() and highbd scale_and_extend_frame().
+  const unsigned int sl0_w = 80;
+  const unsigned int sl0_h = 60;
+
+  for (const Case &c : cases) {
+    vpx_codec_enc_cfg_t cfg;
+    ASSERT_EQ(vpx_codec_enc_config_default(vpx_codec_vp9_cx(), &cfg, 0),
+              VPX_CODEC_OK);
+    cfg.g_profile = c.profile;
+    cfg.g_w = src_w;
+    cfg.g_h = src_h;
+    cfg.g_bit_depth = c.bit_depth;
+    cfg.g_input_bit_depth = c.bit_depth;
+    cfg.g_lag_in_frames = 0;
+    cfg.rc_end_usage = VPX_CBR;
+    cfg.rc_target_bitrate = 500;
+    cfg.ss_number_layers = 2;
+    cfg.ts_number_layers = 1;
+    cfg.ss_target_bitrate[0] = 500;
+    cfg.ss_target_bitrate[1] = 0;
+    cfg.ts_target_bitrate[0] = 500;
+    cfg.layer_target_bitrate[0] = 500;
+    cfg.layer_target_bitrate[1] = 0;
+
+    const bool highbd = c.bit_depth > VPX_BITS_8;
+    vpx_codec_ctx_t enc = {};
+    ASSERT_EQ(vpx_codec_enc_init(&enc, vpx_codec_vp9_cx(), &cfg,
+                                 highbd ? VPX_CODEC_USE_HIGHBITDEPTH : 0),
+              VPX_CODEC_OK);
+    std::unique_ptr<vpx_codec_ctx_t, decltype(&vpx_codec_destroy)> enc_guard(
+        &enc, vpx_codec_destroy);
+    ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_CPUUSED, 6), VPX_CODEC_OK);
+
+    vpx_svc_extra_cfg_t svc_cfg = {};
+    for (int i = 0; i < VPX_MAX_LAYERS; ++i) {
+      svc_cfg.max_quantizers[i] = 58;
+      svc_cfg.min_quantizers[i] = 2;
+      svc_cfg.scaling_factor_num[i] = 1;
+      svc_cfg.scaling_factor_den[i] = 1;
+    }
+    svc_cfg.scaling_factor_num[0] = 5;
+    svc_cfg.scaling_factor_den[0] = 8;
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_PARAMETERS, &svc_cfg),
+              VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC, 1), VPX_CODEC_OK);
+
+    vpx_codec_ctx_t dec = {};
+    ASSERT_EQ(vpx_codec_dec_init(&dec, vpx_codec_vp9_dx(), nullptr, 0),
+              VPX_CODEC_OK);
+    std::unique_ptr<vpx_codec_ctx_t, decltype(&vpx_codec_destroy)> dec_guard(
+        &dec, vpx_codec_destroy);
+
+    std::unique_ptr<vpx_image_t, decltype(&vpx_img_free)> img(
+        vpx_img_alloc(nullptr, c.fmt, src_w, src_h, 1), vpx_img_free);
+    ASSERT_NE(img, nullptr);
+    const int y_val = 128;
+    const int uv_val = 1 << (c.bit_depth - 1);
+    const unsigned int uv_w =
+        (img->d_w + img->x_chroma_shift) >> img->x_chroma_shift;
+    const unsigned int uv_h =
+        (img->d_h + img->y_chroma_shift) >> img->y_chroma_shift;
+    if (highbd) {
+      for (unsigned int y = 0; y < img->d_h; ++y) {
+        uint16_t *row = reinterpret_cast<uint16_t *>(
+            img->planes[VPX_PLANE_Y] + y * img->stride[VPX_PLANE_Y]);
+        for (unsigned int x = 0; x < img->d_w; ++x) row[x] = y_val;
+      }
+      for (unsigned int y = 0; y < uv_h; ++y) {
+        uint16_t *u_row = reinterpret_cast<uint16_t *>(
+            img->planes[VPX_PLANE_U] + y * img->stride[VPX_PLANE_U]);
+        uint16_t *v_row = reinterpret_cast<uint16_t *>(
+            img->planes[VPX_PLANE_V] + y * img->stride[VPX_PLANE_V]);
+        for (unsigned int x = 0; x < uv_w; ++x) {
+          u_row[x] = uv_val;
+          v_row[x] = uv_val;
+        }
+      }
+    } else {
+      for (unsigned int y = 0; y < img->d_h; ++y) {
+        memset(img->planes[VPX_PLANE_Y] + y * img->stride[VPX_PLANE_Y], y_val,
+               img->d_w);
+      }
+      for (unsigned int y = 0; y < uv_h; ++y) {
+        memset(img->planes[VPX_PLANE_U] + y * img->stride[VPX_PLANE_U], uv_val,
+               uv_w);
+        memset(img->planes[VPX_PLANE_V] + y * img->stride[VPX_PLANE_V], uv_val,
+               uv_w);
+      }
+    }
+
+    EXPECT_EQ(vpx_codec_encode(&enc, img.get(), 0, 1, 0, VPX_DL_REALTIME),
+              VPX_CODEC_OK);
+    vpx_codec_iter_t iter = nullptr;
+    const vpx_codec_cx_pkt_t *pkt = nullptr;
+    bool checked_sl0 = false;
+    while ((pkt = vpx_codec_get_cx_data(&enc, &iter)) != nullptr) {
+      if (pkt->kind == VPX_CODEC_CX_FRAME_PKT) {
+        EXPECT_EQ(
+            vpx_codec_decode(
+                &dec, static_cast<const uint8_t *>(pkt->data.frame.buf),
+                static_cast<unsigned int>(pkt->data.frame.sz), nullptr, 0),
+            VPX_CODEC_OK);
+        vpx_codec_iter_t dec_iter = nullptr;
+        vpx_image_t *dimg = nullptr;
+        while ((dimg = vpx_codec_get_frame(&dec, &dec_iter)) != nullptr) {
+          if (dimg->d_w != sl0_w || dimg->d_h != sl0_h) continue;
+          checked_sl0 = true;
+          const unsigned int d_uv_w =
+              (dimg->d_w + dimg->x_chroma_shift) >> dimg->x_chroma_shift;
+          const unsigned int d_uv_h =
+              (dimg->d_h + dimg->y_chroma_shift) >> dimg->y_chroma_shift;
+          bool mismatch = false;
+          for (int p = 1; p <= 2 && !mismatch; ++p) {
+            for (unsigned int y = 0; y < d_uv_h && !mismatch; ++y) {
+              for (unsigned int x = 0; x < d_uv_w; ++x) {
+                const int got =
+                    highbd ? reinterpret_cast<const uint16_t *>(
+                                 dimg->planes[p] + y * dimg->stride[p])[x]
+                           : dimg->planes[p][y * dimg->stride[p] + x];
+                if (got != uv_val) {
+                  ADD_FAILURE()
+                      << "Chroma plane " << p << " mismatch at (" << x << ", "
+                      << y << "): got " << got << ", expected " << uv_val
+                      << " (fmt=" << c.fmt << ", bd=" << c.bit_depth << ")";
+                  mismatch = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(checked_sl0);
+  }
+}
+#endif  // CONFIG_VP9_DECODER
+
+TEST(EncodeAPI, Vp9SvcScaleSubsamplingSwitch) {
+  struct SwitchCase {
+    vpx_img_fmt_t fmt0;
+    unsigned int profile0, w0, h0;
+    vpx_img_fmt_t fmt1;
+    unsigned int profile1, w1, h1;
+    vpx_bit_depth_t bit_depth;
+    int scale_num, scale_den;
+  };
+  const SwitchCase cases[] = {
+    { VPX_IMG_FMT_I444, 1, 128, 96, VPX_IMG_FMT_I422, 1, 128, 96, VPX_BITS_8, 5,
+      8 },
+    { VPX_IMG_FMT_I444, 1, 128, 96, VPX_IMG_FMT_I420, 0, 1024, 768, VPX_BITS_8,
+      5, 8 },
+    { VPX_IMG_FMT_I420, 0, 512, 384, VPX_IMG_FMT_I444, 1, 512, 384, VPX_BITS_8,
+      1, 2 },
+#if CONFIG_VP9_HIGHBITDEPTH
+    { VPX_IMG_FMT_I44416, 3, 128, 96, VPX_IMG_FMT_I42216, 3, 128, 96,
+      VPX_BITS_10, 5, 8 },
+    { VPX_IMG_FMT_I44416, 3, 128, 96, VPX_IMG_FMT_I42016, 2, 512, 384,
+      VPX_BITS_10, 5, 8 },
+#endif
+  };
+
+  auto alloc_and_fill = [](vpx_img_fmt_t fmt, unsigned int w, unsigned int h,
+                           vpx_bit_depth_t bd) {
+    std::unique_ptr<vpx_image_t, decltype(&vpx_img_free)> img(
+        vpx_img_alloc(nullptr, fmt, w, h, 1), vpx_img_free);
+    if (!img) return img;
+    const bool highbd = bd > VPX_BITS_8;
+    const int val = 1 << (bd - 1);
+    const unsigned int uv_w =
+        (img->d_w + img->x_chroma_shift) >> img->x_chroma_shift;
+    const unsigned int uv_h =
+        (img->d_h + img->y_chroma_shift) >> img->y_chroma_shift;
+    if (highbd) {
+      for (unsigned int y = 0; y < img->d_h; ++y) {
+        uint16_t *row = reinterpret_cast<uint16_t *>(
+            img->planes[VPX_PLANE_Y] + y * img->stride[VPX_PLANE_Y]);
+        for (unsigned int x = 0; x < img->d_w; ++x) row[x] = val;
+      }
+      for (unsigned int y = 0; y < uv_h; ++y) {
+        uint16_t *u_row = reinterpret_cast<uint16_t *>(
+            img->planes[VPX_PLANE_U] + y * img->stride[VPX_PLANE_U]);
+        uint16_t *v_row = reinterpret_cast<uint16_t *>(
+            img->planes[VPX_PLANE_V] + y * img->stride[VPX_PLANE_V]);
+        for (unsigned int x = 0; x < uv_w; ++x) {
+          u_row[x] = val;
+          v_row[x] = val;
+        }
+      }
+    } else {
+      for (unsigned int y = 0; y < img->d_h; ++y) {
+        memset(img->planes[VPX_PLANE_Y] + y * img->stride[VPX_PLANE_Y], val,
+               img->d_w);
+      }
+      for (unsigned int y = 0; y < uv_h; ++y) {
+        memset(img->planes[VPX_PLANE_U] + y * img->stride[VPX_PLANE_U], val,
+               uv_w);
+        memset(img->planes[VPX_PLANE_V] + y * img->stride[VPX_PLANE_V], val,
+               uv_w);
+      }
+    }
+    return img;
+  };
+
+  for (const SwitchCase &c : cases) {
+    vpx_codec_enc_cfg_t cfg;
+    ASSERT_EQ(vpx_codec_enc_config_default(vpx_codec_vp9_cx(), &cfg, 0),
+              VPX_CODEC_OK);
+    cfg.g_profile = c.profile0;
+    cfg.g_w = c.w0;
+    cfg.g_h = c.h0;
+    cfg.g_bit_depth = c.bit_depth;
+    cfg.g_input_bit_depth = c.bit_depth;
+    cfg.g_lag_in_frames = 0;
+    cfg.rc_end_usage = VPX_CBR;
+    cfg.rc_target_bitrate = 500;
+    cfg.ss_number_layers = 2;
+    cfg.ts_number_layers = 1;
+    cfg.ss_target_bitrate[0] = 250;
+    cfg.ss_target_bitrate[1] = 250;
+    cfg.ts_target_bitrate[0] = 500;
+    cfg.layer_target_bitrate[0] = 250;
+    cfg.layer_target_bitrate[1] = 250;
+
+    const bool highbd = c.bit_depth > VPX_BITS_8;
+    vpx_codec_ctx_t enc = {};
+    ASSERT_EQ(vpx_codec_enc_init(&enc, vpx_codec_vp9_cx(), &cfg,
+                                 highbd ? VPX_CODEC_USE_HIGHBITDEPTH : 0),
+              VPX_CODEC_OK);
+    std::unique_ptr<vpx_codec_ctx_t, decltype(&vpx_codec_destroy)> enc_guard(
+        &enc, vpx_codec_destroy);
+    ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_CPUUSED, 6), VPX_CODEC_OK);
+    ASSERT_EQ(
+        vpx_codec_control(&enc, VP9E_SET_TUNE_CONTENT, VP9E_CONTENT_SCREEN),
+        VPX_CODEC_OK);
+
+    vpx_svc_extra_cfg_t svc_cfg = {};
+    for (int i = 0; i < VPX_MAX_LAYERS; ++i) {
+      svc_cfg.max_quantizers[i] = 58;
+      svc_cfg.min_quantizers[i] = 2;
+      svc_cfg.scaling_factor_num[i] = 1;
+      svc_cfg.scaling_factor_den[i] = 1;
+    }
+    svc_cfg.scaling_factor_num[0] = c.scale_num;
+    svc_cfg.scaling_factor_den[0] = c.scale_den;
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_PARAMETERS, &svc_cfg),
+              VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC, 1), VPX_CODEC_OK);
+
+    auto img0 = alloc_and_fill(c.fmt0, c.w0, c.h0, c.bit_depth);
+    ASSERT_NE(img0, nullptr);
+    ASSERT_EQ(vpx_codec_encode(&enc, img0.get(), 0, 1, 0, VPX_DL_REALTIME),
+              VPX_CODEC_OK);
+    vpx_codec_iter_t iter = nullptr;
+    while (vpx_codec_get_cx_data(&enc, &iter) != nullptr) {
+    }
+
+    if (c.profile1 != c.profile0 || c.w1 != c.w0 || c.h1 != c.h0) {
+      cfg.g_profile = c.profile1;
+      cfg.g_w = c.w1;
+      cfg.g_h = c.h1;
+      ASSERT_EQ(vpx_codec_enc_config_set(&enc, &cfg), VPX_CODEC_OK);
+    }
+
+    auto img1 = alloc_and_fill(c.fmt1, c.w1, c.h1, c.bit_depth);
+    ASSERT_NE(img1, nullptr);
+    ASSERT_EQ(vpx_codec_encode(&enc, img1.get(), 1, 1, 0, VPX_DL_REALTIME),
+              VPX_CODEC_OK);
+    iter = nullptr;
+    while (vpx_codec_get_cx_data(&enc, &iter) != nullptr) {
+    }
+  }
+}
 #endif  // CONFIG_VP9_ENCODER
 
 }  // namespace
