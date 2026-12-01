@@ -3134,13 +3134,17 @@ static void scale_and_extend_frame(const YV12_BUFFER_CONFIG *src,
     const int src_stride = src_strides[i];
     const int dst_stride = dst_strides[i];
     for (y = 0; y < dst_h; y += 16) {
-      const int y_q4 = y * (16 / factor) * src_h / dst_h + phase_scaler;
+      const int y_q4 =
+          (int)((int64_t)y * (16 / factor) * src_h / dst_h + phase_scaler);
       for (x = 0; x < dst_w; x += 16) {
-        const int x_q4 = x * (16 / factor) * src_w / dst_w + phase_scaler;
-        const uint8_t *src_ptr = srcs[i] +
-                                 (y / factor) * src_h / dst_h * src_stride +
-                                 (x / factor) * src_w / dst_w;
-        uint8_t *dst_ptr = dsts[i] + (y / factor) * dst_stride + (x / factor);
+        const int x_q4 =
+            (int)((int64_t)x * (16 / factor) * src_w / dst_w + phase_scaler);
+        const uint8_t *src_ptr =
+            srcs[i] +
+            (ptrdiff_t)((int64_t)(y / factor) * src_h / dst_h) * src_stride +
+            (ptrdiff_t)((int64_t)(x / factor) * src_w / dst_w);
+        uint8_t *dst_ptr =
+            dsts[i] + (ptrdiff_t)(y / factor) * dst_stride + (x / factor);
 
         if (src->flags & YV12_FLAG_HIGHBITDEPTH) {
           vpx_highbd_convolve8(CONVERT_TO_SHORTPTR(src_ptr), src_stride,

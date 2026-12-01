@@ -6272,6 +6272,75 @@ TEST(EncodeAPI, Vp9ExternalDownwardResizeNonAligned4Threads) {
 
   ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
 }
+
+#if CONFIG_VP9_HIGHBITDEPTH
+// Regression test for signed 32-bit overflow in x_q4 during 10-bit resize
+// (11587x9 -> 11587x8). Bug: 591194936.
+TEST(EncodeAPI, Vp9HighbdResizeLargeWidthPhaseOverflow) {
+  const vpx_codec_iface_t *const iface = vpx_codec_vp9_cx();
+  vpx_codec_enc_cfg_t cfg = {};
+  ASSERT_EQ(vpx_codec_enc_config_default(iface, &cfg, 0), VPX_CODEC_OK);
+  cfg.g_profile = 2;
+  cfg.g_bit_depth = VPX_BITS_10;
+  cfg.g_input_bit_depth = 10;
+  cfg.g_w = 11587;
+  cfg.g_h = 9;
+  cfg.g_timebase.num = 1;
+  cfg.g_timebase.den = 30;
+  cfg.g_lag_in_frames = 0;
+  cfg.g_pass = VPX_RC_ONE_PASS;
+  cfg.rc_end_usage = VPX_CBR;
+  cfg.rc_target_bitrate = 1000;
+  cfg.ss_number_layers = 1;
+  cfg.ts_number_layers = 2;
+  cfg.ts_rate_decimator[0] = 2;
+  cfg.ts_rate_decimator[1] = 1;
+  cfg.ts_periodicity = 2;
+  cfg.ts_layer_id[0] = 0;
+  cfg.ts_layer_id[1] = 1;
+  cfg.ts_target_bitrate[0] = 600;
+  cfg.ts_target_bitrate[1] = 1000;
+
+  vpx_codec_ctx_t enc;
+  ASSERT_EQ(vpx_codec_enc_init(&enc, iface, &cfg, VPX_CODEC_USE_HIGHBITDEPTH),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_CPUUSED, 7), VPX_CODEC_OK);
+
+  vpx_svc_extra_cfg_t svc_cfg = {};
+  svc_cfg.max_quantizers[0] = 56;
+  svc_cfg.min_quantizers[0] = 2;
+  svc_cfg.max_quantizers[1] = 56;
+  svc_cfg.min_quantizers[1] = 2;
+  svc_cfg.scaling_factor_num[0] = 1;
+  svc_cfg.scaling_factor_den[0] = 1;
+  svc_cfg.speed_per_layer[0] = 7;
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_PARAMETERS, &svc_cfg),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC, 1), VPX_CODEC_OK);
+
+  // Encode initial 11587x9 frame to populate reference buffer.
+  vpx_image_t *img9 = CreateImage(VPX_BITS_10, VPX_IMG_FMT_I42016, 11587, 9);
+  ASSERT_NE(img9, nullptr);
+  ASSERT_EQ(vpx_codec_encode(&enc, img9, 0, 1, 0, VPX_DL_REALTIME),
+            VPX_CODEC_OK);
+  vpx_img_free(img9);
+
+  // Shrink height to 8; triggers scale_and_extend_frame() at width 11587.
+  cfg.g_h = 8;
+  ASSERT_EQ(vpx_codec_enc_config_set(&enc, &cfg), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_PARAMETERS, &svc_cfg),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC, 1), VPX_CODEC_OK);
+
+  vpx_image_t *img8 = CreateImage(VPX_BITS_10, VPX_IMG_FMT_I42016, 11587, 8);
+  ASSERT_NE(img8, nullptr);
+  ASSERT_EQ(vpx_codec_encode(&enc, img8, 1, 1, 0, VPX_DL_REALTIME),
+            VPX_CODEC_OK);
+  vpx_img_free(img8);
+
+  ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
+}
+#endif  // CONFIG_VP9_HIGHBITDEPTH
 #endif  // CONFIG_VP9_ENCODER
 
 }  // namespace
