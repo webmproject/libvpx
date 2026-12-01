@@ -6211,6 +6211,67 @@ TEST(EncodeAPI, Vp9SvcLastInterLayerNewmvScreenContent) {
   vpx_img_free(img_half);
   ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
 }
+
+TEST(EncodeAPI, Vp9ExternalDownwardResizeNonAligned4Threads) {
+  vpx_codec_enc_cfg_t cfg;
+  ASSERT_EQ(vpx_codec_enc_config_default(vpx_codec_vp9_cx(), &cfg, 0),
+            VPX_CODEC_OK);
+  cfg.g_w = 640;
+  cfg.g_h = 480;
+  cfg.g_threads = 4;
+  cfg.g_lag_in_frames = 0;
+  cfg.rc_end_usage = VPX_CBR;
+  cfg.rc_target_bitrate = 500;
+  cfg.kf_mode = VPX_KF_AUTO;
+  cfg.kf_min_dist = 10;
+  cfg.kf_max_dist = 10;
+
+  vpx_codec_ctx_t enc;
+  ASSERT_EQ(vpx_codec_enc_init(&enc, vpx_codec_vp9_cx(), &cfg, 0),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_CPUUSED, 6), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_ROW_MT, 1), VPX_CODEC_OK);
+
+  libvpx_test::ACMRandom rnd(libvpx_test::ACMRandom::DeterministicSeed());
+  auto encode_frames = [&](unsigned int w, unsigned int h, int start_pts,
+                           int count) {
+    std::unique_ptr<vpx_image_t, decltype(&vpx_img_free)> img(
+        vpx_img_alloc(nullptr, VPX_IMG_FMT_I420, w, h, 1), vpx_img_free);
+    ASSERT_NE(img, nullptr);
+    const unsigned int uv_w = (w + 1) >> 1;
+    const unsigned int uv_h = (h + 1) >> 1;
+    for (int f = 0; f < count; ++f) {
+      for (unsigned int y = 0; y < h; ++y) {
+        for (unsigned int x = 0; x < w; ++x) {
+          img->planes[VPX_PLANE_Y][y * img->stride[VPX_PLANE_Y] + x] =
+              rnd.Rand8();
+        }
+      }
+      for (unsigned int y = 0; y < uv_h; ++y) {
+        for (unsigned int x = 0; x < uv_w; ++x) {
+          img->planes[VPX_PLANE_U][y * img->stride[VPX_PLANE_U] + x] =
+              rnd.Rand8();
+          img->planes[VPX_PLANE_V][y * img->stride[VPX_PLANE_V] + x] =
+              rnd.Rand8();
+        }
+      }
+      ASSERT_EQ(vpx_codec_encode(&enc, img.get(), start_pts + f, 1, 0,
+                                 VPX_DL_REALTIME),
+                VPX_CODEC_OK);
+      vpx_codec_iter_t iter = nullptr;
+      while (vpx_codec_get_cx_data(&enc, &iter) != nullptr) {
+      }
+    }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(encode_frames(640, 480, 0, 15));
+  cfg.g_w = 317;
+  cfg.g_h = 235;
+  ASSERT_EQ(vpx_codec_enc_config_set(&enc, &cfg), VPX_CODEC_OK);
+  ASSERT_NO_FATAL_FAILURE(encode_frames(317, 235, 15, 25));
+
+  ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
+}
 #endif  // CONFIG_VP9_ENCODER
 
 }  // namespace
