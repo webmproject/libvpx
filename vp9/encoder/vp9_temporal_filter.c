@@ -1316,9 +1316,18 @@ static void adjust_arnr_filter(VP9_COMP *cpi, int distance, int group_boost,
   // if (cpi->oxcf.pass == 2 && cpi->multi_arf_allowed)
   //   if (gf_group->rf_level[gf_group->index] != GF_ARF_STD) strength >>= 1;
 
-  // TODO(jingning): Skip temporal filtering for intermediate frames that will
-  // be used as show_existing_frame. Need to further explore the possibility to
-  // apply certain filter.
+  // Skip temporal filtering for the intermediate ARFs of a multi-layer ARF
+  // group. They are displayed as they are, through show_existing_frame, so
+  // filtering them filters visible frames for little gain in prediction. Only
+  // the top-level ARF, the reference of the whole group, is filtered. The key
+  // frame call (distance == -1) is not part of the ARF structure.
+  // TODO(jingning): Need to further explore the possibility to apply certain
+  // filter.
+  if (distance != -1 && oxcf->pass == 2) {
+    const GF_GROUP *const gf_group = &cpi->twopass.gf_group;
+    if (gf_group->rf_level[gf_group->index] == GF_ARF_LOW) frames = 1;
+  }
+
   if (frames <= 1) {
     frames = 1;
     *frames_backward = 0;

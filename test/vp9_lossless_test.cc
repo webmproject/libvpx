@@ -26,8 +26,8 @@ class LosslessTest
       public ::libvpx_test::CodecTestWithParam<libvpx_test::TestMode> {
  protected:
   LosslessTest()
-      : EncoderTest(GET_PARAM(0)), psnr_(kMaxPsnr), nframes_(0),
-        encoding_mode_(GET_PARAM(1)) {}
+      : EncoderTest(GET_PARAM(0)), auto_alt_ref_(-1), psnr_(kMaxPsnr),
+        nframes_(0), encoding_mode_(GET_PARAM(1)) {}
 
   ~LosslessTest() override = default;
 
@@ -44,6 +44,9 @@ class LosslessTest
       if (cfg_.rc_max_quantizer > 0 || cfg_.rc_min_quantizer > 0) {
         encoder->Control(VP9E_SET_LOSSLESS, 1);
       }
+      if (auto_alt_ref_ >= 0) {
+        encoder->Control(VP8E_SET_ENABLEAUTOALTREF, auto_alt_ref_);
+      }
     }
   }
 
@@ -57,6 +60,9 @@ class LosslessTest
   }
 
   double GetMinPsnr() const { return psnr_; }
+
+  // VP8E_SET_ENABLEAUTOALTREF value to set; negative leaves the default.
+  int auto_alt_ref_;
 
  private:
   double psnr_;
@@ -113,6 +119,28 @@ TEST_P(LosslessTest, TestLossLessEncodingCtrl) {
 
   libvpx_test::I420VideoSource video("hantro_collage_w352h288.yuv", 352, 288,
                                      timebase.den, timebase.num, 0, 10);
+  ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
+  const double psnr_lossless = GetMinPsnr();
+  EXPECT_GE(psnr_lossless, kMaxPsnr);
+}
+
+// The intermediate ARFs of a multi-layer ARF group are displayed through
+// show_existing_frame. They must reach the decoder unaltered by the ARF
+// temporal filter, otherwise the output is not lossless.
+TEST_P(LosslessTest, TestLossLessEncodingMultiLayerArf) {
+  if (GET_PARAM(1) != ::libvpx_test::kTwoPassGood) return;
+  const vpx_rational timebase = { 33333333, 1000000000 };
+  cfg_.g_timebase = timebase;
+  cfg_.rc_target_bitrate = 2000;
+  cfg_.g_lag_in_frames = 25;
+  cfg_.rc_min_quantizer = 0;
+  cfg_.rc_max_quantizer = 0;
+  auto_alt_ref_ = 6;
+
+  init_flags_ = VPX_CODEC_USE_PSNR;
+
+  libvpx_test::I420VideoSource video("hantro_collage_w352h288.yuv", 352, 288,
+                                     timebase.den, timebase.num, 0, 40);
   ASSERT_NO_FATAL_FAILURE(RunLoop(&video));
   const double psnr_lossless = GetMinPsnr();
   EXPECT_GE(psnr_lossless, kMaxPsnr);
