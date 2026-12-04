@@ -9,9 +9,11 @@
  */
 
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <memory>
 
 #include "vpx/vpx_image.h"
 #include "gtest/gtest.h"
@@ -36,12 +38,18 @@ TEST(VpxImageTest, VpxImgWrapInvalidAlign) {
 }
 
 TEST(VpxImageTest, VpxImgWrapI42xOddWidth) {
+  constexpr int kHeight = 32;
+  constexpr int kMaxWidth = 4913;
+  // Allocate enough storage for the largest width and format
+  // (VPX_IMG_FMT_I42216, 32 bps) per vpx_img_wrap()'s documented minimum size.
+  constexpr int kAlignedMaxWidth = (kMaxWidth + 1) & ~1;
+  auto buf = std::make_unique<unsigned char[]>(static_cast<size_t>(kHeight) *
+                                               kAlignedMaxWidth * 4);
   vpx_image_t img;
-  unsigned char buf[1];  // Should not be read
   char str[32];
   for (const auto format : { VPX_IMG_FMT_I420, VPX_IMG_FMT_I422,
                              VPX_IMG_FMT_I42016, VPX_IMG_FMT_I42216 }) {
-    for (const int width : { 1, 711, 4913 }) {
+    for (const int width : { 1, 711, kMaxWidth }) {
       snprintf(str, sizeof(str), "format: %d width: %d", format, width);
       SCOPED_TRACE(str);
       const int stride_in_bytes =
@@ -49,7 +57,8 @@ TEST(VpxImageTest, VpxImgWrapI42xOddWidth) {
       const int uv_width = (width + 1) / 2;
       const int uv_stride_in_bytes =
           (format & VPX_IMG_FMT_HIGHBITDEPTH) ? uv_width * 2 : uv_width;
-      EXPECT_EQ(vpx_img_wrap(&img, format, width, 32, /*stride_align=*/1, buf),
+      ASSERT_EQ(vpx_img_wrap(&img, format, width, kHeight, /*stride_align=*/1,
+                             buf.get()),
                 &img);
       EXPECT_EQ(img.stride[VPX_PLANE_Y], stride_in_bytes);
       EXPECT_EQ(img.stride[VPX_PLANE_U], uv_stride_in_bytes);
@@ -59,23 +68,34 @@ TEST(VpxImageTest, VpxImgWrapI42xOddWidth) {
 }
 
 TEST(VpxImageTest, VpxImgWrapNV12OddWidth) {
+  constexpr int kHeight = 32;
+  constexpr int kMaxWidth = 4913;
+  constexpr int kMaxStrideAlign = 16;
+  // Allocate enough storage for the largest width and stride alignment
+  // (VPX_IMG_FMT_NV12, 12 bps) per vpx_img_wrap()'s documented minimum size.
+  constexpr int kAlignedMaxWidth = (kMaxWidth + 1) & ~1;
+  constexpr int kMaxStride =
+      (kAlignedMaxWidth + kMaxStrideAlign - 1) & ~(kMaxStrideAlign - 1);
+  auto buf = std::make_unique<unsigned char[]>(static_cast<size_t>(kHeight) *
+                                               kMaxStride * 12 / 8);
   vpx_image_t img;
-  unsigned char buf[1];  // Should not be read
 
-  for (const int width : { 1, 711, 4913 }) {
+  for (const int width : { 1, 711, kMaxWidth }) {
+    SCOPED_TRACE(width);
     const int uv_stride_in_bytes = 2 * ((width + 1) / 2);
 
-    EXPECT_EQ(vpx_img_wrap(&img, VPX_IMG_FMT_NV12, width, 32,
-                           /*stride_align=*/1, buf),
+    ASSERT_EQ(vpx_img_wrap(&img, VPX_IMG_FMT_NV12, width, kHeight,
+                           /*stride_align=*/1, buf.get()),
               &img);
     EXPECT_EQ(img.stride[VPX_PLANE_Y], width);
     EXPECT_EQ(img.stride[VPX_PLANE_U], uv_stride_in_bytes);
     EXPECT_EQ(img.stride[VPX_PLANE_V], uv_stride_in_bytes);
     EXPECT_EQ(img.planes[VPX_PLANE_V], img.planes[VPX_PLANE_U] + 1);
 
-    const int aligned_stride = (width + 15) & ~15;
-    EXPECT_EQ(vpx_img_wrap(&img, VPX_IMG_FMT_NV12, width, 32,
-                           /*stride_align=*/16, buf),
+    const int aligned_stride =
+        (width + kMaxStrideAlign - 1) & ~(kMaxStrideAlign - 1);
+    ASSERT_EQ(vpx_img_wrap(&img, VPX_IMG_FMT_NV12, width, kHeight,
+                           kMaxStrideAlign, buf.get()),
               &img);
     EXPECT_EQ(img.stride[VPX_PLANE_Y], aligned_stride);
     EXPECT_EQ(img.stride[VPX_PLANE_U], aligned_stride);
