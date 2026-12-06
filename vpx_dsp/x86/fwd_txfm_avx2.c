@@ -38,6 +38,17 @@ static VPX_FORCE_INLINE int fdct_has_saturated(__m256i max_abs) {
       _mm256_cmpeq_epi16(_mm256_min_epu16(max_abs, sat_thresh), sat_thresh);
   return _mm256_movemask_epi8(sat) != 0;
 }
+
+static VPX_FORCE_INLINE __m256i fdct_packs_epi32(__m256i a, __m256i b,
+                                                 __m256i *max_abs) {
+  return fdct_sat_track(_mm256_packs_epi32(a, b), max_abs);
+}
+
+static VPX_FORCE_INLINE __m256i fdct_slli2_epi16(__m256i a,
+                                                 __m256i *max_pre_shift) {
+  *max_pre_shift = _mm256_max_epu16(*max_pre_shift, _mm256_abs_epi16(a));
+  return _mm256_slli_epi16(a, 2);
+}
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 
 static VPX_FORCE_INLINE void load_buffer_16bit_to_16bit_avx2(
@@ -500,16 +511,46 @@ void vpx_highbd_fdct16x16_avx2(const int16_t *input, tran_low_t *output,
 }
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 
-#if !CONFIG_VP9_HIGHBITDEPTH
+static INLINE void store_fdct32_row16_avx2(__m256i tr, int16_t *curr,
+                                           int16_t *next) {
+  _mm_storeu_si128((__m128i *)curr, _mm256_castsi256_si128(tr));
+  _mm_storeu_si128((__m128i *)next, _mm256_extracti128_si256(tr, 1));
+}
+
+static INLINE void store_fdct32_row_tran_low_avx2(__m256i tr, tran_low_t *curr,
+                                                  tran_low_t *next) {
+#if CONFIG_VP9_HIGHBITDEPTH
+  _mm256_storeu_si256((__m256i *)curr,
+                      _mm256_cvtepi16_epi32(_mm256_castsi256_si128(tr)));
+  _mm256_storeu_si256((__m256i *)next,
+                      _mm256_cvtepi16_epi32(_mm256_extracti128_si256(tr, 1)));
+#else
+  store_fdct32_row16_avx2(tr, curr, next);
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+}
+
+#define DCT_HIGH_BIT_DEPTH 0
 #define FDCT32x32_2D_AVX2 vpx_fdct32x32_rd_avx2
 #define FDCT32x32_HIGH_PRECISION 0
 #include "vpx_dsp/x86/fwd_dct32x32_impl_avx2.h"
 #undef FDCT32x32_2D_AVX2
 #undef FDCT32x32_HIGH_PRECISION
+#undef DCT_HIGH_BIT_DEPTH
 
+#define DCT_HIGH_BIT_DEPTH 0
 #define FDCT32x32_2D_AVX2 vpx_fdct32x32_avx2
 #define FDCT32x32_HIGH_PRECISION 1
 #include "vpx_dsp/x86/fwd_dct32x32_impl_avx2.h"  // NOLINT
 #undef FDCT32x32_2D_AVX2
 #undef FDCT32x32_HIGH_PRECISION
-#endif  // !CONFIG_VP9_HIGHBITDEPTH
+#undef DCT_HIGH_BIT_DEPTH
+
+#if CONFIG_VP9_HIGHBITDEPTH
+#define DCT_HIGH_BIT_DEPTH 1
+#define FDCT32x32_2D_AVX2 vpx_highbd_fdct32x32_rd_avx2
+#define FDCT32x32_HIGH_PRECISION 0
+#include "vpx_dsp/x86/fwd_dct32x32_impl_avx2.h"  // NOLINT
+#undef FDCT32x32_2D_AVX2
+#undef FDCT32x32_HIGH_PRECISION
+#undef DCT_HIGH_BIT_DEPTH
+#endif  // CONFIG_VP9_HIGHBITDEPTH

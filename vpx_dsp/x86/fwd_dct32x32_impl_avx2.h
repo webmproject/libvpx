@@ -41,11 +41,48 @@ static INLINE __m256i k_packs_epi64_avx2(__m256i a, __m256i b) {
 }
 #endif
 
+#if DCT_HIGH_BIT_DEPTH && FDCT32x32_HIGH_PRECISION
+#error "DCT_HIGH_BIT_DEPTH requires !FDCT32x32_HIGH_PRECISION"
+#endif
+
+#if DCT_HIGH_BIT_DEPTH
+#define FDCT32_ADD_EPI16(a, b) fdct_adds_epi16((a), (b), &max_abs)
+#define FDCT32_SUB_EPI16(a, b) fdct_subs_epi16((a), (b), &max_abs)
+#define FDCT32_PACKS_EPI32(a, b) fdct_packs_epi32((a), (b), &max_abs)
+#define FDCT32_SLLI2_EPI16(a) fdct_slli2_epi16((a), &max_pre_shift)
+// Stage 1 pass-0 ina +/- inb feeds FDCT32_SLLI2_EPI16 immediately; saturate
+// without redundant max_abs tracking because max_pre_shift checks it next.
+#define FDCT32_STAGE1_ADD(a, b) _mm256_adds_epi16((a), (b))
+#define FDCT32_STAGE1_SUB(a, b) _mm256_subs_epi16((a), (b))
+#else
+#define FDCT32_ADD_EPI16(a, b) _mm256_add_epi16((a), (b))
+#define FDCT32_SUB_EPI16(a, b) _mm256_sub_epi16((a), (b))
+#define FDCT32_PACKS_EPI32(a, b) _mm256_packs_epi32((a), (b))
+#define FDCT32_SLLI2_EPI16(a) _mm256_slli_epi16((a), 2)
+#define FDCT32_STAGE1_ADD(a, b) _mm256_add_epi16((a), (b))
+#define FDCT32_STAGE1_SUB(a, b) _mm256_sub_epi16((a), (b))
+#endif  // DCT_HIGH_BIT_DEPTH
+
+#define STORE_FDCT32_8X8(fn, curr, next, r0, r1, r2, r3, r4, r5, r6, r7) \
+  do {                                                                   \
+    fn((r0), (curr) + 0 * 32, (next) + 0 * 32);                          \
+    fn((r1), (curr) + 1 * 32, (next) + 1 * 32);                          \
+    fn((r2), (curr) + 2 * 32, (next) + 2 * 32);                          \
+    fn((r3), (curr) + 3 * 32, (next) + 3 * 32);                          \
+    fn((r4), (curr) + 4 * 32, (next) + 4 * 32);                          \
+    fn((r5), (curr) + 5 * 32, (next) + 5 * 32);                          \
+    fn((r6), (curr) + 6 * 32, (next) + 6 * 32);                          \
+    fn((r7), (curr) + 7 * 32, (next) + 7 * 32);                          \
+    (curr) += 8;                                                         \
+    (next) += 8;                                                         \
+  } while (0)
+
 // Prevent ThinLTO/AutoFDO from inlining the 2 KiB stack buffer and large
 // transform body into RD/encode callers (negligible call overhead vs 32x32
 // transform latency).
 VPX_NOINLINE
-void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
+void FDCT32x32_2D_AVX2(const int16_t *input, tran_low_t *output_org,
+                       int stride) {
   // Calculate pre-multiplied strides
   const int str1 = stride;
   const int str2 = 2 * stride;
@@ -96,6 +133,10 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
   const __m256i k__DCT_CONST_ROUNDING = _mm256_set1_epi32(DCT_CONST_ROUNDING);
   const __m256i kZero = _mm256_setzero_si256();
   const __m256i kOne = _mm256_set1_epi16(1);
+#if DCT_HIGH_BIT_DEPTH
+  __m256i max_abs = _mm256_setzero_si256();
+  __m256i max_pre_shift = _mm256_setzero_si256();
+#endif  // DCT_HIGH_BIT_DEPTH
   // Do the two transform/transpose passes
   int pass;
   for (pass = 0; pass < 2; ++pass) {
@@ -133,22 +174,22 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i inb1 =
               _mm256_loadu_si256((const __m256i *)(inb - str1));
           const __m256i inb0 = _mm256_loadu_si256((const __m256i *)(inb));
-          step1a[0] = _mm256_add_epi16(ina0, inb0);
-          step1a[1] = _mm256_add_epi16(ina1, inb1);
-          step1a[2] = _mm256_add_epi16(ina2, inb2);
-          step1a[3] = _mm256_add_epi16(ina3, inb3);
-          step1b[-3] = _mm256_sub_epi16(ina3, inb3);
-          step1b[-2] = _mm256_sub_epi16(ina2, inb2);
-          step1b[-1] = _mm256_sub_epi16(ina1, inb1);
-          step1b[-0] = _mm256_sub_epi16(ina0, inb0);
-          step1a[0] = _mm256_slli_epi16(step1a[0], 2);
-          step1a[1] = _mm256_slli_epi16(step1a[1], 2);
-          step1a[2] = _mm256_slli_epi16(step1a[2], 2);
-          step1a[3] = _mm256_slli_epi16(step1a[3], 2);
-          step1b[-3] = _mm256_slli_epi16(step1b[-3], 2);
-          step1b[-2] = _mm256_slli_epi16(step1b[-2], 2);
-          step1b[-1] = _mm256_slli_epi16(step1b[-1], 2);
-          step1b[-0] = _mm256_slli_epi16(step1b[-0], 2);
+          step1a[0] = FDCT32_STAGE1_ADD(ina0, inb0);
+          step1a[1] = FDCT32_STAGE1_ADD(ina1, inb1);
+          step1a[2] = FDCT32_STAGE1_ADD(ina2, inb2);
+          step1a[3] = FDCT32_STAGE1_ADD(ina3, inb3);
+          step1b[-3] = FDCT32_STAGE1_SUB(ina3, inb3);
+          step1b[-2] = FDCT32_STAGE1_SUB(ina2, inb2);
+          step1b[-1] = FDCT32_STAGE1_SUB(ina1, inb1);
+          step1b[-0] = FDCT32_STAGE1_SUB(ina0, inb0);
+          step1a[0] = FDCT32_SLLI2_EPI16(step1a[0]);
+          step1a[1] = FDCT32_SLLI2_EPI16(step1a[1]);
+          step1a[2] = FDCT32_SLLI2_EPI16(step1a[2]);
+          step1a[3] = FDCT32_SLLI2_EPI16(step1a[3]);
+          step1b[-3] = FDCT32_SLLI2_EPI16(step1b[-3]);
+          step1b[-2] = FDCT32_SLLI2_EPI16(step1b[-2]);
+          step1b[-1] = FDCT32_SLLI2_EPI16(step1b[-1]);
+          step1b[-0] = FDCT32_SLLI2_EPI16(step1b[-0]);
         }
         {
           const int16_t *ina = in + 4 * str1;
@@ -169,22 +210,22 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i inb1 =
               _mm256_loadu_si256((const __m256i *)(inb - str1));
           const __m256i inb0 = _mm256_loadu_si256((const __m256i *)(inb));
-          step1a[0] = _mm256_add_epi16(ina0, inb0);
-          step1a[1] = _mm256_add_epi16(ina1, inb1);
-          step1a[2] = _mm256_add_epi16(ina2, inb2);
-          step1a[3] = _mm256_add_epi16(ina3, inb3);
-          step1b[-3] = _mm256_sub_epi16(ina3, inb3);
-          step1b[-2] = _mm256_sub_epi16(ina2, inb2);
-          step1b[-1] = _mm256_sub_epi16(ina1, inb1);
-          step1b[-0] = _mm256_sub_epi16(ina0, inb0);
-          step1a[0] = _mm256_slli_epi16(step1a[0], 2);
-          step1a[1] = _mm256_slli_epi16(step1a[1], 2);
-          step1a[2] = _mm256_slli_epi16(step1a[2], 2);
-          step1a[3] = _mm256_slli_epi16(step1a[3], 2);
-          step1b[-3] = _mm256_slli_epi16(step1b[-3], 2);
-          step1b[-2] = _mm256_slli_epi16(step1b[-2], 2);
-          step1b[-1] = _mm256_slli_epi16(step1b[-1], 2);
-          step1b[-0] = _mm256_slli_epi16(step1b[-0], 2);
+          step1a[0] = FDCT32_STAGE1_ADD(ina0, inb0);
+          step1a[1] = FDCT32_STAGE1_ADD(ina1, inb1);
+          step1a[2] = FDCT32_STAGE1_ADD(ina2, inb2);
+          step1a[3] = FDCT32_STAGE1_ADD(ina3, inb3);
+          step1b[-3] = FDCT32_STAGE1_SUB(ina3, inb3);
+          step1b[-2] = FDCT32_STAGE1_SUB(ina2, inb2);
+          step1b[-1] = FDCT32_STAGE1_SUB(ina1, inb1);
+          step1b[-0] = FDCT32_STAGE1_SUB(ina0, inb0);
+          step1a[0] = FDCT32_SLLI2_EPI16(step1a[0]);
+          step1a[1] = FDCT32_SLLI2_EPI16(step1a[1]);
+          step1a[2] = FDCT32_SLLI2_EPI16(step1a[2]);
+          step1a[3] = FDCT32_SLLI2_EPI16(step1a[3]);
+          step1b[-3] = FDCT32_SLLI2_EPI16(step1b[-3]);
+          step1b[-2] = FDCT32_SLLI2_EPI16(step1b[-2]);
+          step1b[-1] = FDCT32_SLLI2_EPI16(step1b[-1]);
+          step1b[-0] = FDCT32_SLLI2_EPI16(step1b[-0]);
         }
         {
           const int16_t *ina = in + 8 * str1;
@@ -205,22 +246,22 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i inb1 =
               _mm256_loadu_si256((const __m256i *)(inb - str1));
           const __m256i inb0 = _mm256_loadu_si256((const __m256i *)(inb));
-          step1a[0] = _mm256_add_epi16(ina0, inb0);
-          step1a[1] = _mm256_add_epi16(ina1, inb1);
-          step1a[2] = _mm256_add_epi16(ina2, inb2);
-          step1a[3] = _mm256_add_epi16(ina3, inb3);
-          step1b[-3] = _mm256_sub_epi16(ina3, inb3);
-          step1b[-2] = _mm256_sub_epi16(ina2, inb2);
-          step1b[-1] = _mm256_sub_epi16(ina1, inb1);
-          step1b[-0] = _mm256_sub_epi16(ina0, inb0);
-          step1a[0] = _mm256_slli_epi16(step1a[0], 2);
-          step1a[1] = _mm256_slli_epi16(step1a[1], 2);
-          step1a[2] = _mm256_slli_epi16(step1a[2], 2);
-          step1a[3] = _mm256_slli_epi16(step1a[3], 2);
-          step1b[-3] = _mm256_slli_epi16(step1b[-3], 2);
-          step1b[-2] = _mm256_slli_epi16(step1b[-2], 2);
-          step1b[-1] = _mm256_slli_epi16(step1b[-1], 2);
-          step1b[-0] = _mm256_slli_epi16(step1b[-0], 2);
+          step1a[0] = FDCT32_STAGE1_ADD(ina0, inb0);
+          step1a[1] = FDCT32_STAGE1_ADD(ina1, inb1);
+          step1a[2] = FDCT32_STAGE1_ADD(ina2, inb2);
+          step1a[3] = FDCT32_STAGE1_ADD(ina3, inb3);
+          step1b[-3] = FDCT32_STAGE1_SUB(ina3, inb3);
+          step1b[-2] = FDCT32_STAGE1_SUB(ina2, inb2);
+          step1b[-1] = FDCT32_STAGE1_SUB(ina1, inb1);
+          step1b[-0] = FDCT32_STAGE1_SUB(ina0, inb0);
+          step1a[0] = FDCT32_SLLI2_EPI16(step1a[0]);
+          step1a[1] = FDCT32_SLLI2_EPI16(step1a[1]);
+          step1a[2] = FDCT32_SLLI2_EPI16(step1a[2]);
+          step1a[3] = FDCT32_SLLI2_EPI16(step1a[3]);
+          step1b[-3] = FDCT32_SLLI2_EPI16(step1b[-3]);
+          step1b[-2] = FDCT32_SLLI2_EPI16(step1b[-2]);
+          step1b[-1] = FDCT32_SLLI2_EPI16(step1b[-1]);
+          step1b[-0] = FDCT32_SLLI2_EPI16(step1b[-0]);
         }
         {
           const int16_t *ina = in + 12 * str1;
@@ -241,22 +282,22 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i inb1 =
               _mm256_loadu_si256((const __m256i *)(inb - str1));
           const __m256i inb0 = _mm256_loadu_si256((const __m256i *)(inb));
-          step1a[0] = _mm256_add_epi16(ina0, inb0);
-          step1a[1] = _mm256_add_epi16(ina1, inb1);
-          step1a[2] = _mm256_add_epi16(ina2, inb2);
-          step1a[3] = _mm256_add_epi16(ina3, inb3);
-          step1b[-3] = _mm256_sub_epi16(ina3, inb3);
-          step1b[-2] = _mm256_sub_epi16(ina2, inb2);
-          step1b[-1] = _mm256_sub_epi16(ina1, inb1);
-          step1b[-0] = _mm256_sub_epi16(ina0, inb0);
-          step1a[0] = _mm256_slli_epi16(step1a[0], 2);
-          step1a[1] = _mm256_slli_epi16(step1a[1], 2);
-          step1a[2] = _mm256_slli_epi16(step1a[2], 2);
-          step1a[3] = _mm256_slli_epi16(step1a[3], 2);
-          step1b[-3] = _mm256_slli_epi16(step1b[-3], 2);
-          step1b[-2] = _mm256_slli_epi16(step1b[-2], 2);
-          step1b[-1] = _mm256_slli_epi16(step1b[-1], 2);
-          step1b[-0] = _mm256_slli_epi16(step1b[-0], 2);
+          step1a[0] = FDCT32_STAGE1_ADD(ina0, inb0);
+          step1a[1] = FDCT32_STAGE1_ADD(ina1, inb1);
+          step1a[2] = FDCT32_STAGE1_ADD(ina2, inb2);
+          step1a[3] = FDCT32_STAGE1_ADD(ina3, inb3);
+          step1b[-3] = FDCT32_STAGE1_SUB(ina3, inb3);
+          step1b[-2] = FDCT32_STAGE1_SUB(ina2, inb2);
+          step1b[-1] = FDCT32_STAGE1_SUB(ina1, inb1);
+          step1b[-0] = FDCT32_STAGE1_SUB(ina0, inb0);
+          step1a[0] = FDCT32_SLLI2_EPI16(step1a[0]);
+          step1a[1] = FDCT32_SLLI2_EPI16(step1a[1]);
+          step1a[2] = FDCT32_SLLI2_EPI16(step1a[2]);
+          step1a[3] = FDCT32_SLLI2_EPI16(step1a[3]);
+          step1b[-3] = FDCT32_SLLI2_EPI16(step1b[-3]);
+          step1b[-2] = FDCT32_SLLI2_EPI16(step1b[-2]);
+          step1b[-1] = FDCT32_SLLI2_EPI16(step1b[-1]);
+          step1b[-0] = FDCT32_SLLI2_EPI16(step1b[-0]);
         }
       } else {
         int16_t *in = &intermediate[column_start];
@@ -275,14 +316,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           __m256i in29 = _mm256_loadu_si256((const __m256i *)(in + 29 * 32));
           __m256i in30 = _mm256_loadu_si256((const __m256i *)(in + 30 * 32));
           __m256i in31 = _mm256_loadu_si256((const __m256i *)(in + 31 * 32));
-          step1[0] = _mm256_add_epi16(in00, in31);
-          step1[1] = _mm256_add_epi16(in01, in30);
-          step1[2] = _mm256_add_epi16(in02, in29);
-          step1[3] = _mm256_add_epi16(in03, in28);
-          step1[28] = _mm256_sub_epi16(in03, in28);
-          step1[29] = _mm256_sub_epi16(in02, in29);
-          step1[30] = _mm256_sub_epi16(in01, in30);
-          step1[31] = _mm256_sub_epi16(in00, in31);
+          step1[0] = FDCT32_ADD_EPI16(in00, in31);
+          step1[1] = FDCT32_ADD_EPI16(in01, in30);
+          step1[2] = FDCT32_ADD_EPI16(in02, in29);
+          step1[3] = FDCT32_ADD_EPI16(in03, in28);
+          step1[28] = FDCT32_SUB_EPI16(in03, in28);
+          step1[29] = FDCT32_SUB_EPI16(in02, in29);
+          step1[30] = FDCT32_SUB_EPI16(in01, in30);
+          step1[31] = FDCT32_SUB_EPI16(in00, in31);
         }
         {
           __m256i in04 = _mm256_loadu_si256((const __m256i *)(in + 4 * 32));
@@ -293,14 +334,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           __m256i in25 = _mm256_loadu_si256((const __m256i *)(in + 25 * 32));
           __m256i in26 = _mm256_loadu_si256((const __m256i *)(in + 26 * 32));
           __m256i in27 = _mm256_loadu_si256((const __m256i *)(in + 27 * 32));
-          step1[4] = _mm256_add_epi16(in04, in27);
-          step1[5] = _mm256_add_epi16(in05, in26);
-          step1[6] = _mm256_add_epi16(in06, in25);
-          step1[7] = _mm256_add_epi16(in07, in24);
-          step1[24] = _mm256_sub_epi16(in07, in24);
-          step1[25] = _mm256_sub_epi16(in06, in25);
-          step1[26] = _mm256_sub_epi16(in05, in26);
-          step1[27] = _mm256_sub_epi16(in04, in27);
+          step1[4] = FDCT32_ADD_EPI16(in04, in27);
+          step1[5] = FDCT32_ADD_EPI16(in05, in26);
+          step1[6] = FDCT32_ADD_EPI16(in06, in25);
+          step1[7] = FDCT32_ADD_EPI16(in07, in24);
+          step1[24] = FDCT32_SUB_EPI16(in07, in24);
+          step1[25] = FDCT32_SUB_EPI16(in06, in25);
+          step1[26] = FDCT32_SUB_EPI16(in05, in26);
+          step1[27] = FDCT32_SUB_EPI16(in04, in27);
         }
         {
           __m256i in08 = _mm256_loadu_si256((const __m256i *)(in + 8 * 32));
@@ -311,14 +352,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           __m256i in21 = _mm256_loadu_si256((const __m256i *)(in + 21 * 32));
           __m256i in22 = _mm256_loadu_si256((const __m256i *)(in + 22 * 32));
           __m256i in23 = _mm256_loadu_si256((const __m256i *)(in + 23 * 32));
-          step1[8] = _mm256_add_epi16(in08, in23);
-          step1[9] = _mm256_add_epi16(in09, in22);
-          step1[10] = _mm256_add_epi16(in10, in21);
-          step1[11] = _mm256_add_epi16(in11, in20);
-          step1[20] = _mm256_sub_epi16(in11, in20);
-          step1[21] = _mm256_sub_epi16(in10, in21);
-          step1[22] = _mm256_sub_epi16(in09, in22);
-          step1[23] = _mm256_sub_epi16(in08, in23);
+          step1[8] = FDCT32_ADD_EPI16(in08, in23);
+          step1[9] = FDCT32_ADD_EPI16(in09, in22);
+          step1[10] = FDCT32_ADD_EPI16(in10, in21);
+          step1[11] = FDCT32_ADD_EPI16(in11, in20);
+          step1[20] = FDCT32_SUB_EPI16(in11, in20);
+          step1[21] = FDCT32_SUB_EPI16(in10, in21);
+          step1[22] = FDCT32_SUB_EPI16(in09, in22);
+          step1[23] = FDCT32_SUB_EPI16(in08, in23);
         }
         {
           __m256i in12 = _mm256_loadu_si256((const __m256i *)(in + 12 * 32));
@@ -329,34 +370,34 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           __m256i in17 = _mm256_loadu_si256((const __m256i *)(in + 17 * 32));
           __m256i in18 = _mm256_loadu_si256((const __m256i *)(in + 18 * 32));
           __m256i in19 = _mm256_loadu_si256((const __m256i *)(in + 19 * 32));
-          step1[12] = _mm256_add_epi16(in12, in19);
-          step1[13] = _mm256_add_epi16(in13, in18);
-          step1[14] = _mm256_add_epi16(in14, in17);
-          step1[15] = _mm256_add_epi16(in15, in16);
-          step1[16] = _mm256_sub_epi16(in15, in16);
-          step1[17] = _mm256_sub_epi16(in14, in17);
-          step1[18] = _mm256_sub_epi16(in13, in18);
-          step1[19] = _mm256_sub_epi16(in12, in19);
+          step1[12] = FDCT32_ADD_EPI16(in12, in19);
+          step1[13] = FDCT32_ADD_EPI16(in13, in18);
+          step1[14] = FDCT32_ADD_EPI16(in14, in17);
+          step1[15] = FDCT32_ADD_EPI16(in15, in16);
+          step1[16] = FDCT32_SUB_EPI16(in15, in16);
+          step1[17] = FDCT32_SUB_EPI16(in14, in17);
+          step1[18] = FDCT32_SUB_EPI16(in13, in18);
+          step1[19] = FDCT32_SUB_EPI16(in12, in19);
         }
       }
       // Stage 2
       {
-        step2[0] = _mm256_add_epi16(step1[0], step1[15]);
-        step2[1] = _mm256_add_epi16(step1[1], step1[14]);
-        step2[2] = _mm256_add_epi16(step1[2], step1[13]);
-        step2[3] = _mm256_add_epi16(step1[3], step1[12]);
-        step2[4] = _mm256_add_epi16(step1[4], step1[11]);
-        step2[5] = _mm256_add_epi16(step1[5], step1[10]);
-        step2[6] = _mm256_add_epi16(step1[6], step1[9]);
-        step2[7] = _mm256_add_epi16(step1[7], step1[8]);
-        step2[8] = _mm256_sub_epi16(step1[7], step1[8]);
-        step2[9] = _mm256_sub_epi16(step1[6], step1[9]);
-        step2[10] = _mm256_sub_epi16(step1[5], step1[10]);
-        step2[11] = _mm256_sub_epi16(step1[4], step1[11]);
-        step2[12] = _mm256_sub_epi16(step1[3], step1[12]);
-        step2[13] = _mm256_sub_epi16(step1[2], step1[13]);
-        step2[14] = _mm256_sub_epi16(step1[1], step1[14]);
-        step2[15] = _mm256_sub_epi16(step1[0], step1[15]);
+        step2[0] = FDCT32_ADD_EPI16(step1[0], step1[15]);
+        step2[1] = FDCT32_ADD_EPI16(step1[1], step1[14]);
+        step2[2] = FDCT32_ADD_EPI16(step1[2], step1[13]);
+        step2[3] = FDCT32_ADD_EPI16(step1[3], step1[12]);
+        step2[4] = FDCT32_ADD_EPI16(step1[4], step1[11]);
+        step2[5] = FDCT32_ADD_EPI16(step1[5], step1[10]);
+        step2[6] = FDCT32_ADD_EPI16(step1[6], step1[9]);
+        step2[7] = FDCT32_ADD_EPI16(step1[7], step1[8]);
+        step2[8] = FDCT32_SUB_EPI16(step1[7], step1[8]);
+        step2[9] = FDCT32_SUB_EPI16(step1[6], step1[9]);
+        step2[10] = FDCT32_SUB_EPI16(step1[5], step1[10]);
+        step2[11] = FDCT32_SUB_EPI16(step1[4], step1[11]);
+        step2[12] = FDCT32_SUB_EPI16(step1[3], step1[12]);
+        step2[13] = FDCT32_SUB_EPI16(step1[2], step1[13]);
+        step2[14] = FDCT32_SUB_EPI16(step1[1], step1[14]);
+        step2[15] = FDCT32_SUB_EPI16(step1[0], step1[15]);
       }
       {
         const __m256i s2_20_0 = _mm256_unpacklo_epi16(step1[27], step1[20]);
@@ -433,14 +474,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
         const __m256i s2_27_6 = _mm256_srai_epi32(s2_27_4, DCT_CONST_BITS);
         const __m256i s2_27_7 = _mm256_srai_epi32(s2_27_5, DCT_CONST_BITS);
         // Combine
-        step2[20] = _mm256_packs_epi32(s2_20_6, s2_20_7);
-        step2[21] = _mm256_packs_epi32(s2_21_6, s2_21_7);
-        step2[22] = _mm256_packs_epi32(s2_22_6, s2_22_7);
-        step2[23] = _mm256_packs_epi32(s2_23_6, s2_23_7);
-        step2[24] = _mm256_packs_epi32(s2_24_6, s2_24_7);
-        step2[25] = _mm256_packs_epi32(s2_25_6, s2_25_7);
-        step2[26] = _mm256_packs_epi32(s2_26_6, s2_26_7);
-        step2[27] = _mm256_packs_epi32(s2_27_6, s2_27_7);
+        step2[20] = FDCT32_PACKS_EPI32(s2_20_6, s2_20_7);
+        step2[21] = FDCT32_PACKS_EPI32(s2_21_6, s2_21_7);
+        step2[22] = FDCT32_PACKS_EPI32(s2_22_6, s2_22_7);
+        step2[23] = FDCT32_PACKS_EPI32(s2_23_6, s2_23_7);
+        step2[24] = FDCT32_PACKS_EPI32(s2_24_6, s2_24_7);
+        step2[25] = FDCT32_PACKS_EPI32(s2_25_6, s2_25_7);
+        step2[26] = FDCT32_PACKS_EPI32(s2_26_6, s2_26_7);
+        step2[27] = FDCT32_PACKS_EPI32(s2_27_6, s2_27_7);
       }
 
 #if !FDCT32x32_HIGH_PRECISION
@@ -480,71 +521,71 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
         __m256i s3_30_0 = _mm256_cmpgt_epi16(kZero, step1[30]);
         __m256i s3_31_0 = _mm256_cmpgt_epi16(kZero, step1[31]);
 
-        step2[0] = _mm256_sub_epi16(step2[0], s3_00_0);
-        step2[1] = _mm256_sub_epi16(step2[1], s3_01_0);
-        step2[2] = _mm256_sub_epi16(step2[2], s3_02_0);
-        step2[3] = _mm256_sub_epi16(step2[3], s3_03_0);
-        step2[4] = _mm256_sub_epi16(step2[4], s3_04_0);
-        step2[5] = _mm256_sub_epi16(step2[5], s3_05_0);
-        step2[6] = _mm256_sub_epi16(step2[6], s3_06_0);
-        step2[7] = _mm256_sub_epi16(step2[7], s3_07_0);
-        step2[8] = _mm256_sub_epi16(step2[8], s2_08_0);
-        step2[9] = _mm256_sub_epi16(step2[9], s2_09_0);
-        step2[10] = _mm256_sub_epi16(step2[10], s3_10_0);
-        step2[11] = _mm256_sub_epi16(step2[11], s3_11_0);
-        step2[12] = _mm256_sub_epi16(step2[12], s3_12_0);
-        step2[13] = _mm256_sub_epi16(step2[13], s3_13_0);
-        step2[14] = _mm256_sub_epi16(step2[14], s2_14_0);
-        step2[15] = _mm256_sub_epi16(step2[15], s2_15_0);
-        step1[16] = _mm256_sub_epi16(step1[16], s3_16_0);
-        step1[17] = _mm256_sub_epi16(step1[17], s3_17_0);
-        step1[18] = _mm256_sub_epi16(step1[18], s3_18_0);
-        step1[19] = _mm256_sub_epi16(step1[19], s3_19_0);
-        step2[20] = _mm256_sub_epi16(step2[20], s3_20_0);
-        step2[21] = _mm256_sub_epi16(step2[21], s3_21_0);
-        step2[22] = _mm256_sub_epi16(step2[22], s3_22_0);
-        step2[23] = _mm256_sub_epi16(step2[23], s3_23_0);
-        step2[24] = _mm256_sub_epi16(step2[24], s3_24_0);
-        step2[25] = _mm256_sub_epi16(step2[25], s3_25_0);
-        step2[26] = _mm256_sub_epi16(step2[26], s3_26_0);
-        step2[27] = _mm256_sub_epi16(step2[27], s3_27_0);
-        step1[28] = _mm256_sub_epi16(step1[28], s3_28_0);
-        step1[29] = _mm256_sub_epi16(step1[29], s3_29_0);
-        step1[30] = _mm256_sub_epi16(step1[30], s3_30_0);
-        step1[31] = _mm256_sub_epi16(step1[31], s3_31_0);
+        step2[0] = FDCT32_SUB_EPI16(step2[0], s3_00_0);
+        step2[1] = FDCT32_SUB_EPI16(step2[1], s3_01_0);
+        step2[2] = FDCT32_SUB_EPI16(step2[2], s3_02_0);
+        step2[3] = FDCT32_SUB_EPI16(step2[3], s3_03_0);
+        step2[4] = FDCT32_SUB_EPI16(step2[4], s3_04_0);
+        step2[5] = FDCT32_SUB_EPI16(step2[5], s3_05_0);
+        step2[6] = FDCT32_SUB_EPI16(step2[6], s3_06_0);
+        step2[7] = FDCT32_SUB_EPI16(step2[7], s3_07_0);
+        step2[8] = FDCT32_SUB_EPI16(step2[8], s2_08_0);
+        step2[9] = FDCT32_SUB_EPI16(step2[9], s2_09_0);
+        step2[10] = FDCT32_SUB_EPI16(step2[10], s3_10_0);
+        step2[11] = FDCT32_SUB_EPI16(step2[11], s3_11_0);
+        step2[12] = FDCT32_SUB_EPI16(step2[12], s3_12_0);
+        step2[13] = FDCT32_SUB_EPI16(step2[13], s3_13_0);
+        step2[14] = FDCT32_SUB_EPI16(step2[14], s2_14_0);
+        step2[15] = FDCT32_SUB_EPI16(step2[15], s2_15_0);
+        step1[16] = FDCT32_SUB_EPI16(step1[16], s3_16_0);
+        step1[17] = FDCT32_SUB_EPI16(step1[17], s3_17_0);
+        step1[18] = FDCT32_SUB_EPI16(step1[18], s3_18_0);
+        step1[19] = FDCT32_SUB_EPI16(step1[19], s3_19_0);
+        step2[20] = FDCT32_SUB_EPI16(step2[20], s3_20_0);
+        step2[21] = FDCT32_SUB_EPI16(step2[21], s3_21_0);
+        step2[22] = FDCT32_SUB_EPI16(step2[22], s3_22_0);
+        step2[23] = FDCT32_SUB_EPI16(step2[23], s3_23_0);
+        step2[24] = FDCT32_SUB_EPI16(step2[24], s3_24_0);
+        step2[25] = FDCT32_SUB_EPI16(step2[25], s3_25_0);
+        step2[26] = FDCT32_SUB_EPI16(step2[26], s3_26_0);
+        step2[27] = FDCT32_SUB_EPI16(step2[27], s3_27_0);
+        step1[28] = FDCT32_SUB_EPI16(step1[28], s3_28_0);
+        step1[29] = FDCT32_SUB_EPI16(step1[29], s3_29_0);
+        step1[30] = FDCT32_SUB_EPI16(step1[30], s3_30_0);
+        step1[31] = FDCT32_SUB_EPI16(step1[31], s3_31_0);
 
-        step2[0] = _mm256_add_epi16(step2[0], kOne);
-        step2[1] = _mm256_add_epi16(step2[1], kOne);
-        step2[2] = _mm256_add_epi16(step2[2], kOne);
-        step2[3] = _mm256_add_epi16(step2[3], kOne);
-        step2[4] = _mm256_add_epi16(step2[4], kOne);
-        step2[5] = _mm256_add_epi16(step2[5], kOne);
-        step2[6] = _mm256_add_epi16(step2[6], kOne);
-        step2[7] = _mm256_add_epi16(step2[7], kOne);
-        step2[8] = _mm256_add_epi16(step2[8], kOne);
-        step2[9] = _mm256_add_epi16(step2[9], kOne);
-        step2[10] = _mm256_add_epi16(step2[10], kOne);
-        step2[11] = _mm256_add_epi16(step2[11], kOne);
-        step2[12] = _mm256_add_epi16(step2[12], kOne);
-        step2[13] = _mm256_add_epi16(step2[13], kOne);
-        step2[14] = _mm256_add_epi16(step2[14], kOne);
-        step2[15] = _mm256_add_epi16(step2[15], kOne);
-        step1[16] = _mm256_add_epi16(step1[16], kOne);
-        step1[17] = _mm256_add_epi16(step1[17], kOne);
-        step1[18] = _mm256_add_epi16(step1[18], kOne);
-        step1[19] = _mm256_add_epi16(step1[19], kOne);
-        step2[20] = _mm256_add_epi16(step2[20], kOne);
-        step2[21] = _mm256_add_epi16(step2[21], kOne);
-        step2[22] = _mm256_add_epi16(step2[22], kOne);
-        step2[23] = _mm256_add_epi16(step2[23], kOne);
-        step2[24] = _mm256_add_epi16(step2[24], kOne);
-        step2[25] = _mm256_add_epi16(step2[25], kOne);
-        step2[26] = _mm256_add_epi16(step2[26], kOne);
-        step2[27] = _mm256_add_epi16(step2[27], kOne);
-        step1[28] = _mm256_add_epi16(step1[28], kOne);
-        step1[29] = _mm256_add_epi16(step1[29], kOne);
-        step1[30] = _mm256_add_epi16(step1[30], kOne);
-        step1[31] = _mm256_add_epi16(step1[31], kOne);
+        step2[0] = FDCT32_ADD_EPI16(step2[0], kOne);
+        step2[1] = FDCT32_ADD_EPI16(step2[1], kOne);
+        step2[2] = FDCT32_ADD_EPI16(step2[2], kOne);
+        step2[3] = FDCT32_ADD_EPI16(step2[3], kOne);
+        step2[4] = FDCT32_ADD_EPI16(step2[4], kOne);
+        step2[5] = FDCT32_ADD_EPI16(step2[5], kOne);
+        step2[6] = FDCT32_ADD_EPI16(step2[6], kOne);
+        step2[7] = FDCT32_ADD_EPI16(step2[7], kOne);
+        step2[8] = FDCT32_ADD_EPI16(step2[8], kOne);
+        step2[9] = FDCT32_ADD_EPI16(step2[9], kOne);
+        step2[10] = FDCT32_ADD_EPI16(step2[10], kOne);
+        step2[11] = FDCT32_ADD_EPI16(step2[11], kOne);
+        step2[12] = FDCT32_ADD_EPI16(step2[12], kOne);
+        step2[13] = FDCT32_ADD_EPI16(step2[13], kOne);
+        step2[14] = FDCT32_ADD_EPI16(step2[14], kOne);
+        step2[15] = FDCT32_ADD_EPI16(step2[15], kOne);
+        step1[16] = FDCT32_ADD_EPI16(step1[16], kOne);
+        step1[17] = FDCT32_ADD_EPI16(step1[17], kOne);
+        step1[18] = FDCT32_ADD_EPI16(step1[18], kOne);
+        step1[19] = FDCT32_ADD_EPI16(step1[19], kOne);
+        step2[20] = FDCT32_ADD_EPI16(step2[20], kOne);
+        step2[21] = FDCT32_ADD_EPI16(step2[21], kOne);
+        step2[22] = FDCT32_ADD_EPI16(step2[22], kOne);
+        step2[23] = FDCT32_ADD_EPI16(step2[23], kOne);
+        step2[24] = FDCT32_ADD_EPI16(step2[24], kOne);
+        step2[25] = FDCT32_ADD_EPI16(step2[25], kOne);
+        step2[26] = FDCT32_ADD_EPI16(step2[26], kOne);
+        step2[27] = FDCT32_ADD_EPI16(step2[27], kOne);
+        step1[28] = FDCT32_ADD_EPI16(step1[28], kOne);
+        step1[29] = FDCT32_ADD_EPI16(step1[29], kOne);
+        step1[30] = FDCT32_ADD_EPI16(step1[30], kOne);
+        step1[31] = FDCT32_ADD_EPI16(step1[31], kOne);
 
         step2[0] = _mm256_srai_epi16(step2[0], 2);
         step2[1] = _mm256_srai_epi16(step2[1], 2);
@@ -586,14 +627,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
 #endif
         // Stage 3
         {
-          step3[0] = _mm256_add_epi16(step2[(8 - 1)], step2[0]);
-          step3[1] = _mm256_add_epi16(step2[(8 - 2)], step2[1]);
-          step3[2] = _mm256_add_epi16(step2[(8 - 3)], step2[2]);
-          step3[3] = _mm256_add_epi16(step2[(8 - 4)], step2[3]);
-          step3[4] = _mm256_sub_epi16(step2[(8 - 5)], step2[4]);
-          step3[5] = _mm256_sub_epi16(step2[(8 - 6)], step2[5]);
-          step3[6] = _mm256_sub_epi16(step2[(8 - 7)], step2[6]);
-          step3[7] = _mm256_sub_epi16(step2[(8 - 8)], step2[7]);
+          step3[0] = FDCT32_ADD_EPI16(step2[(8 - 1)], step2[0]);
+          step3[1] = FDCT32_ADD_EPI16(step2[(8 - 2)], step2[1]);
+          step3[2] = FDCT32_ADD_EPI16(step2[(8 - 3)], step2[2]);
+          step3[3] = FDCT32_ADD_EPI16(step2[(8 - 4)], step2[3]);
+          step3[4] = FDCT32_SUB_EPI16(step2[(8 - 5)], step2[4]);
+          step3[5] = FDCT32_SUB_EPI16(step2[(8 - 6)], step2[5]);
+          step3[6] = FDCT32_SUB_EPI16(step2[(8 - 7)], step2[6]);
+          step3[7] = FDCT32_SUB_EPI16(step2[(8 - 8)], step2[7]);
         }
         {
           const __m256i s3_10_0 = _mm256_unpacklo_epi16(step2[13], step2[10]);
@@ -634,44 +675,44 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i s3_13_6 = _mm256_srai_epi32(s3_13_4, DCT_CONST_BITS);
           const __m256i s3_13_7 = _mm256_srai_epi32(s3_13_5, DCT_CONST_BITS);
           // Combine
-          step3[10] = _mm256_packs_epi32(s3_10_6, s3_10_7);
-          step3[11] = _mm256_packs_epi32(s3_11_6, s3_11_7);
-          step3[12] = _mm256_packs_epi32(s3_12_6, s3_12_7);
-          step3[13] = _mm256_packs_epi32(s3_13_6, s3_13_7);
+          step3[10] = FDCT32_PACKS_EPI32(s3_10_6, s3_10_7);
+          step3[11] = FDCT32_PACKS_EPI32(s3_11_6, s3_11_7);
+          step3[12] = FDCT32_PACKS_EPI32(s3_12_6, s3_12_7);
+          step3[13] = FDCT32_PACKS_EPI32(s3_13_6, s3_13_7);
         }
         {
-          step3[16] = _mm256_add_epi16(step2[23], step1[16]);
-          step3[17] = _mm256_add_epi16(step2[22], step1[17]);
-          step3[18] = _mm256_add_epi16(step2[21], step1[18]);
-          step3[19] = _mm256_add_epi16(step2[20], step1[19]);
-          step3[20] = _mm256_sub_epi16(step1[19], step2[20]);
-          step3[21] = _mm256_sub_epi16(step1[18], step2[21]);
-          step3[22] = _mm256_sub_epi16(step1[17], step2[22]);
-          step3[23] = _mm256_sub_epi16(step1[16], step2[23]);
-          step3[24] = _mm256_sub_epi16(step1[31], step2[24]);
-          step3[25] = _mm256_sub_epi16(step1[30], step2[25]);
-          step3[26] = _mm256_sub_epi16(step1[29], step2[26]);
-          step3[27] = _mm256_sub_epi16(step1[28], step2[27]);
-          step3[28] = _mm256_add_epi16(step2[27], step1[28]);
-          step3[29] = _mm256_add_epi16(step2[26], step1[29]);
-          step3[30] = _mm256_add_epi16(step2[25], step1[30]);
-          step3[31] = _mm256_add_epi16(step2[24], step1[31]);
+          step3[16] = FDCT32_ADD_EPI16(step2[23], step1[16]);
+          step3[17] = FDCT32_ADD_EPI16(step2[22], step1[17]);
+          step3[18] = FDCT32_ADD_EPI16(step2[21], step1[18]);
+          step3[19] = FDCT32_ADD_EPI16(step2[20], step1[19]);
+          step3[20] = FDCT32_SUB_EPI16(step1[19], step2[20]);
+          step3[21] = FDCT32_SUB_EPI16(step1[18], step2[21]);
+          step3[22] = FDCT32_SUB_EPI16(step1[17], step2[22]);
+          step3[23] = FDCT32_SUB_EPI16(step1[16], step2[23]);
+          step3[24] = FDCT32_SUB_EPI16(step1[31], step2[24]);
+          step3[25] = FDCT32_SUB_EPI16(step1[30], step2[25]);
+          step3[26] = FDCT32_SUB_EPI16(step1[29], step2[26]);
+          step3[27] = FDCT32_SUB_EPI16(step1[28], step2[27]);
+          step3[28] = FDCT32_ADD_EPI16(step2[27], step1[28]);
+          step3[29] = FDCT32_ADD_EPI16(step2[26], step1[29]);
+          step3[30] = FDCT32_ADD_EPI16(step2[25], step1[30]);
+          step3[31] = FDCT32_ADD_EPI16(step2[24], step1[31]);
         }
 
         // Stage 4
         {
-          step1[0] = _mm256_add_epi16(step3[3], step3[0]);
-          step1[1] = _mm256_add_epi16(step3[2], step3[1]);
-          step1[2] = _mm256_sub_epi16(step3[1], step3[2]);
-          step1[3] = _mm256_sub_epi16(step3[0], step3[3]);
-          step1[8] = _mm256_add_epi16(step3[11], step2[8]);
-          step1[9] = _mm256_add_epi16(step3[10], step2[9]);
-          step1[10] = _mm256_sub_epi16(step2[9], step3[10]);
-          step1[11] = _mm256_sub_epi16(step2[8], step3[11]);
-          step1[12] = _mm256_sub_epi16(step2[15], step3[12]);
-          step1[13] = _mm256_sub_epi16(step2[14], step3[13]);
-          step1[14] = _mm256_add_epi16(step3[13], step2[14]);
-          step1[15] = _mm256_add_epi16(step3[12], step2[15]);
+          step1[0] = FDCT32_ADD_EPI16(step3[3], step3[0]);
+          step1[1] = FDCT32_ADD_EPI16(step3[2], step3[1]);
+          step1[2] = FDCT32_SUB_EPI16(step3[1], step3[2]);
+          step1[3] = FDCT32_SUB_EPI16(step3[0], step3[3]);
+          step1[8] = FDCT32_ADD_EPI16(step3[11], step2[8]);
+          step1[9] = FDCT32_ADD_EPI16(step3[10], step2[9]);
+          step1[10] = FDCT32_SUB_EPI16(step2[9], step3[10]);
+          step1[11] = FDCT32_SUB_EPI16(step2[8], step3[11]);
+          step1[12] = FDCT32_SUB_EPI16(step2[15], step3[12]);
+          step1[13] = FDCT32_SUB_EPI16(step2[14], step3[13]);
+          step1[14] = FDCT32_ADD_EPI16(step3[13], step2[14]);
+          step1[15] = FDCT32_ADD_EPI16(step3[12], step2[15]);
         }
         {
           const __m256i s1_05_0 = _mm256_unpacklo_epi16(step3[6], step3[5]);
@@ -694,8 +735,8 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i s1_06_6 = _mm256_srai_epi32(s1_06_4, DCT_CONST_BITS);
           const __m256i s1_06_7 = _mm256_srai_epi32(s1_06_5, DCT_CONST_BITS);
           // Combine
-          step1[5] = _mm256_packs_epi32(s1_05_6, s1_05_7);
-          step1[6] = _mm256_packs_epi32(s1_06_6, s1_06_7);
+          step1[5] = FDCT32_PACKS_EPI32(s1_05_6, s1_05_7);
+          step1[6] = FDCT32_PACKS_EPI32(s1_06_6, s1_06_7);
         }
         {
           const __m256i s1_18_0 = _mm256_unpacklo_epi16(step3[18], step3[29]);
@@ -772,21 +813,21 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i s1_29_6 = _mm256_srai_epi32(s1_29_4, DCT_CONST_BITS);
           const __m256i s1_29_7 = _mm256_srai_epi32(s1_29_5, DCT_CONST_BITS);
           // Combine
-          step1[18] = _mm256_packs_epi32(s1_18_6, s1_18_7);
-          step1[19] = _mm256_packs_epi32(s1_19_6, s1_19_7);
-          step1[20] = _mm256_packs_epi32(s1_20_6, s1_20_7);
-          step1[21] = _mm256_packs_epi32(s1_21_6, s1_21_7);
-          step1[26] = _mm256_packs_epi32(s1_26_6, s1_26_7);
-          step1[27] = _mm256_packs_epi32(s1_27_6, s1_27_7);
-          step1[28] = _mm256_packs_epi32(s1_28_6, s1_28_7);
-          step1[29] = _mm256_packs_epi32(s1_29_6, s1_29_7);
+          step1[18] = FDCT32_PACKS_EPI32(s1_18_6, s1_18_7);
+          step1[19] = FDCT32_PACKS_EPI32(s1_19_6, s1_19_7);
+          step1[20] = FDCT32_PACKS_EPI32(s1_20_6, s1_20_7);
+          step1[21] = FDCT32_PACKS_EPI32(s1_21_6, s1_21_7);
+          step1[26] = FDCT32_PACKS_EPI32(s1_26_6, s1_26_7);
+          step1[27] = FDCT32_PACKS_EPI32(s1_27_6, s1_27_7);
+          step1[28] = FDCT32_PACKS_EPI32(s1_28_6, s1_28_7);
+          step1[29] = FDCT32_PACKS_EPI32(s1_29_6, s1_29_7);
         }
         // Stage 5
         {
-          step2[4] = _mm256_add_epi16(step1[5], step3[4]);
-          step2[5] = _mm256_sub_epi16(step3[4], step1[5]);
-          step2[6] = _mm256_sub_epi16(step3[7], step1[6]);
-          step2[7] = _mm256_add_epi16(step1[6], step3[7]);
+          step2[4] = FDCT32_ADD_EPI16(step1[5], step3[4]);
+          step2[5] = FDCT32_SUB_EPI16(step3[4], step1[5]);
+          step2[6] = FDCT32_SUB_EPI16(step3[7], step1[6]);
+          step2[7] = FDCT32_ADD_EPI16(step1[6], step3[7]);
         }
         {
           const __m256i out_00_0 = _mm256_unpacklo_epi16(step1[0], step1[1]);
@@ -835,10 +876,10 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i out_24_6 = _mm256_srai_epi32(out_24_4, DCT_CONST_BITS);
           const __m256i out_24_7 = _mm256_srai_epi32(out_24_5, DCT_CONST_BITS);
           // Combine
-          out[0] = _mm256_packs_epi32(out_00_6, out_00_7);
-          out[16] = _mm256_packs_epi32(out_16_6, out_16_7);
-          out[8] = _mm256_packs_epi32(out_08_6, out_08_7);
-          out[24] = _mm256_packs_epi32(out_24_6, out_24_7);
+          out[0] = FDCT32_PACKS_EPI32(out_00_6, out_00_7);
+          out[16] = FDCT32_PACKS_EPI32(out_16_6, out_16_7);
+          out[8] = FDCT32_PACKS_EPI32(out_08_6, out_08_7);
+          out[24] = FDCT32_PACKS_EPI32(out_24_6, out_24_7);
         }
         {
           const __m256i s2_09_0 = _mm256_unpacklo_epi16(step1[9], step1[14]);
@@ -879,28 +920,28 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i s2_14_6 = _mm256_srai_epi32(s2_14_4, DCT_CONST_BITS);
           const __m256i s2_14_7 = _mm256_srai_epi32(s2_14_5, DCT_CONST_BITS);
           // Combine
-          step2[9] = _mm256_packs_epi32(s2_09_6, s2_09_7);
-          step2[10] = _mm256_packs_epi32(s2_10_6, s2_10_7);
-          step2[13] = _mm256_packs_epi32(s2_13_6, s2_13_7);
-          step2[14] = _mm256_packs_epi32(s2_14_6, s2_14_7);
+          step2[9] = FDCT32_PACKS_EPI32(s2_09_6, s2_09_7);
+          step2[10] = FDCT32_PACKS_EPI32(s2_10_6, s2_10_7);
+          step2[13] = FDCT32_PACKS_EPI32(s2_13_6, s2_13_7);
+          step2[14] = FDCT32_PACKS_EPI32(s2_14_6, s2_14_7);
         }
         {
-          step2[16] = _mm256_add_epi16(step1[19], step3[16]);
-          step2[17] = _mm256_add_epi16(step1[18], step3[17]);
-          step2[18] = _mm256_sub_epi16(step3[17], step1[18]);
-          step2[19] = _mm256_sub_epi16(step3[16], step1[19]);
-          step2[20] = _mm256_sub_epi16(step3[23], step1[20]);
-          step2[21] = _mm256_sub_epi16(step3[22], step1[21]);
-          step2[22] = _mm256_add_epi16(step1[21], step3[22]);
-          step2[23] = _mm256_add_epi16(step1[20], step3[23]);
-          step2[24] = _mm256_add_epi16(step1[27], step3[24]);
-          step2[25] = _mm256_add_epi16(step1[26], step3[25]);
-          step2[26] = _mm256_sub_epi16(step3[25], step1[26]);
-          step2[27] = _mm256_sub_epi16(step3[24], step1[27]);
-          step2[28] = _mm256_sub_epi16(step3[31], step1[28]);
-          step2[29] = _mm256_sub_epi16(step3[30], step1[29]);
-          step2[30] = _mm256_add_epi16(step1[29], step3[30]);
-          step2[31] = _mm256_add_epi16(step1[28], step3[31]);
+          step2[16] = FDCT32_ADD_EPI16(step1[19], step3[16]);
+          step2[17] = FDCT32_ADD_EPI16(step1[18], step3[17]);
+          step2[18] = FDCT32_SUB_EPI16(step3[17], step1[18]);
+          step2[19] = FDCT32_SUB_EPI16(step3[16], step1[19]);
+          step2[20] = FDCT32_SUB_EPI16(step3[23], step1[20]);
+          step2[21] = FDCT32_SUB_EPI16(step3[22], step1[21]);
+          step2[22] = FDCT32_ADD_EPI16(step1[21], step3[22]);
+          step2[23] = FDCT32_ADD_EPI16(step1[20], step3[23]);
+          step2[24] = FDCT32_ADD_EPI16(step1[27], step3[24]);
+          step2[25] = FDCT32_ADD_EPI16(step1[26], step3[25]);
+          step2[26] = FDCT32_SUB_EPI16(step3[25], step1[26]);
+          step2[27] = FDCT32_SUB_EPI16(step3[24], step1[27]);
+          step2[28] = FDCT32_SUB_EPI16(step3[31], step1[28]);
+          step2[29] = FDCT32_SUB_EPI16(step3[30], step1[29]);
+          step2[30] = FDCT32_ADD_EPI16(step1[29], step3[30]);
+          step2[31] = FDCT32_ADD_EPI16(step1[28], step3[31]);
         }
         // Stage 6
         {
@@ -954,20 +995,20 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i out_28_6 = _mm256_srai_epi32(out_28_4, DCT_CONST_BITS);
           const __m256i out_28_7 = _mm256_srai_epi32(out_28_5, DCT_CONST_BITS);
           // Combine
-          out[4] = _mm256_packs_epi32(out_04_6, out_04_7);
-          out[20] = _mm256_packs_epi32(out_20_6, out_20_7);
-          out[12] = _mm256_packs_epi32(out_12_6, out_12_7);
-          out[28] = _mm256_packs_epi32(out_28_6, out_28_7);
+          out[4] = FDCT32_PACKS_EPI32(out_04_6, out_04_7);
+          out[20] = FDCT32_PACKS_EPI32(out_20_6, out_20_7);
+          out[12] = FDCT32_PACKS_EPI32(out_12_6, out_12_7);
+          out[28] = FDCT32_PACKS_EPI32(out_28_6, out_28_7);
         }
         {
-          step3[8] = _mm256_add_epi16(step2[9], step1[8]);
-          step3[9] = _mm256_sub_epi16(step1[8], step2[9]);
-          step3[10] = _mm256_sub_epi16(step1[11], step2[10]);
-          step3[11] = _mm256_add_epi16(step2[10], step1[11]);
-          step3[12] = _mm256_add_epi16(step2[13], step1[12]);
-          step3[13] = _mm256_sub_epi16(step1[12], step2[13]);
-          step3[14] = _mm256_sub_epi16(step1[15], step2[14]);
-          step3[15] = _mm256_add_epi16(step2[14], step1[15]);
+          step3[8] = FDCT32_ADD_EPI16(step2[9], step1[8]);
+          step3[9] = FDCT32_SUB_EPI16(step1[8], step2[9]);
+          step3[10] = FDCT32_SUB_EPI16(step1[11], step2[10]);
+          step3[11] = FDCT32_ADD_EPI16(step2[10], step1[11]);
+          step3[12] = FDCT32_ADD_EPI16(step2[13], step1[12]);
+          step3[13] = FDCT32_SUB_EPI16(step1[12], step2[13]);
+          step3[14] = FDCT32_SUB_EPI16(step1[15], step2[14]);
+          step3[15] = FDCT32_ADD_EPI16(step2[14], step1[15]);
         }
         {
           const __m256i s3_17_0 = _mm256_unpacklo_epi16(step2[17], step2[30]);
@@ -1044,15 +1085,15 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i s3_30_6 = _mm256_srai_epi32(s3_30_4, DCT_CONST_BITS);
           const __m256i s3_30_7 = _mm256_srai_epi32(s3_30_5, DCT_CONST_BITS);
           // Combine
-          step3[17] = _mm256_packs_epi32(s3_17_6, s3_17_7);
-          step3[18] = _mm256_packs_epi32(s3_18_6, s3_18_7);
-          step3[21] = _mm256_packs_epi32(s3_21_6, s3_21_7);
-          step3[22] = _mm256_packs_epi32(s3_22_6, s3_22_7);
+          step3[17] = FDCT32_PACKS_EPI32(s3_17_6, s3_17_7);
+          step3[18] = FDCT32_PACKS_EPI32(s3_18_6, s3_18_7);
+          step3[21] = FDCT32_PACKS_EPI32(s3_21_6, s3_21_7);
+          step3[22] = FDCT32_PACKS_EPI32(s3_22_6, s3_22_7);
           // Combine
-          step3[25] = _mm256_packs_epi32(s3_25_6, s3_25_7);
-          step3[26] = _mm256_packs_epi32(s3_26_6, s3_26_7);
-          step3[29] = _mm256_packs_epi32(s3_29_6, s3_29_7);
-          step3[30] = _mm256_packs_epi32(s3_30_6, s3_30_7);
+          step3[25] = FDCT32_PACKS_EPI32(s3_25_6, s3_25_7);
+          step3[26] = FDCT32_PACKS_EPI32(s3_26_6, s3_26_7);
+          step3[29] = FDCT32_PACKS_EPI32(s3_29_6, s3_29_7);
+          step3[30] = FDCT32_PACKS_EPI32(s3_30_6, s3_30_7);
         }
         // Stage 7
         {
@@ -1146,32 +1187,32 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i out_30_6 = _mm256_srai_epi32(out_30_4, DCT_CONST_BITS);
           const __m256i out_30_7 = _mm256_srai_epi32(out_30_5, DCT_CONST_BITS);
           // Combine
-          out[2] = _mm256_packs_epi32(out_02_6, out_02_7);
-          out[18] = _mm256_packs_epi32(out_18_6, out_18_7);
-          out[10] = _mm256_packs_epi32(out_10_6, out_10_7);
-          out[26] = _mm256_packs_epi32(out_26_6, out_26_7);
-          out[6] = _mm256_packs_epi32(out_06_6, out_06_7);
-          out[22] = _mm256_packs_epi32(out_22_6, out_22_7);
-          out[14] = _mm256_packs_epi32(out_14_6, out_14_7);
-          out[30] = _mm256_packs_epi32(out_30_6, out_30_7);
+          out[2] = FDCT32_PACKS_EPI32(out_02_6, out_02_7);
+          out[18] = FDCT32_PACKS_EPI32(out_18_6, out_18_7);
+          out[10] = FDCT32_PACKS_EPI32(out_10_6, out_10_7);
+          out[26] = FDCT32_PACKS_EPI32(out_26_6, out_26_7);
+          out[6] = FDCT32_PACKS_EPI32(out_06_6, out_06_7);
+          out[22] = FDCT32_PACKS_EPI32(out_22_6, out_22_7);
+          out[14] = FDCT32_PACKS_EPI32(out_14_6, out_14_7);
+          out[30] = FDCT32_PACKS_EPI32(out_30_6, out_30_7);
         }
         {
-          step1[16] = _mm256_add_epi16(step3[17], step2[16]);
-          step1[17] = _mm256_sub_epi16(step2[16], step3[17]);
-          step1[18] = _mm256_sub_epi16(step2[19], step3[18]);
-          step1[19] = _mm256_add_epi16(step3[18], step2[19]);
-          step1[20] = _mm256_add_epi16(step3[21], step2[20]);
-          step1[21] = _mm256_sub_epi16(step2[20], step3[21]);
-          step1[22] = _mm256_sub_epi16(step2[23], step3[22]);
-          step1[23] = _mm256_add_epi16(step3[22], step2[23]);
-          step1[24] = _mm256_add_epi16(step3[25], step2[24]);
-          step1[25] = _mm256_sub_epi16(step2[24], step3[25]);
-          step1[26] = _mm256_sub_epi16(step2[27], step3[26]);
-          step1[27] = _mm256_add_epi16(step3[26], step2[27]);
-          step1[28] = _mm256_add_epi16(step3[29], step2[28]);
-          step1[29] = _mm256_sub_epi16(step2[28], step3[29]);
-          step1[30] = _mm256_sub_epi16(step2[31], step3[30]);
-          step1[31] = _mm256_add_epi16(step3[30], step2[31]);
+          step1[16] = FDCT32_ADD_EPI16(step3[17], step2[16]);
+          step1[17] = FDCT32_SUB_EPI16(step2[16], step3[17]);
+          step1[18] = FDCT32_SUB_EPI16(step2[19], step3[18]);
+          step1[19] = FDCT32_ADD_EPI16(step3[18], step2[19]);
+          step1[20] = FDCT32_ADD_EPI16(step3[21], step2[20]);
+          step1[21] = FDCT32_SUB_EPI16(step2[20], step3[21]);
+          step1[22] = FDCT32_SUB_EPI16(step2[23], step3[22]);
+          step1[23] = FDCT32_ADD_EPI16(step3[22], step2[23]);
+          step1[24] = FDCT32_ADD_EPI16(step3[25], step2[24]);
+          step1[25] = FDCT32_SUB_EPI16(step2[24], step3[25]);
+          step1[26] = FDCT32_SUB_EPI16(step2[27], step3[26]);
+          step1[27] = FDCT32_ADD_EPI16(step3[26], step2[27]);
+          step1[28] = FDCT32_ADD_EPI16(step3[29], step2[28]);
+          step1[29] = FDCT32_SUB_EPI16(step2[28], step3[29]);
+          step1[30] = FDCT32_SUB_EPI16(step2[31], step3[30]);
+          step1[31] = FDCT32_ADD_EPI16(step3[30], step2[31]);
         }
         // Final stage --- outputs indices are bit-reversed.
         {
@@ -1265,14 +1306,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i out_31_6 = _mm256_srai_epi32(out_31_4, DCT_CONST_BITS);
           const __m256i out_31_7 = _mm256_srai_epi32(out_31_5, DCT_CONST_BITS);
           // Combine
-          out[1] = _mm256_packs_epi32(out_01_6, out_01_7);
-          out[17] = _mm256_packs_epi32(out_17_6, out_17_7);
-          out[9] = _mm256_packs_epi32(out_09_6, out_09_7);
-          out[25] = _mm256_packs_epi32(out_25_6, out_25_7);
-          out[7] = _mm256_packs_epi32(out_07_6, out_07_7);
-          out[23] = _mm256_packs_epi32(out_23_6, out_23_7);
-          out[15] = _mm256_packs_epi32(out_15_6, out_15_7);
-          out[31] = _mm256_packs_epi32(out_31_6, out_31_7);
+          out[1] = FDCT32_PACKS_EPI32(out_01_6, out_01_7);
+          out[17] = FDCT32_PACKS_EPI32(out_17_6, out_17_7);
+          out[9] = FDCT32_PACKS_EPI32(out_09_6, out_09_7);
+          out[25] = FDCT32_PACKS_EPI32(out_25_6, out_25_7);
+          out[7] = FDCT32_PACKS_EPI32(out_07_6, out_07_7);
+          out[23] = FDCT32_PACKS_EPI32(out_23_6, out_23_7);
+          out[15] = FDCT32_PACKS_EPI32(out_15_6, out_15_7);
+          out[31] = FDCT32_PACKS_EPI32(out_31_6, out_31_7);
         }
         {
           const __m256i out_05_0 = _mm256_unpacklo_epi16(step1[20], step1[27]);
@@ -1365,14 +1406,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           const __m256i out_27_6 = _mm256_srai_epi32(out_27_4, DCT_CONST_BITS);
           const __m256i out_27_7 = _mm256_srai_epi32(out_27_5, DCT_CONST_BITS);
           // Combine
-          out[5] = _mm256_packs_epi32(out_05_6, out_05_7);
-          out[21] = _mm256_packs_epi32(out_21_6, out_21_7);
-          out[13] = _mm256_packs_epi32(out_13_6, out_13_7);
-          out[29] = _mm256_packs_epi32(out_29_6, out_29_7);
-          out[3] = _mm256_packs_epi32(out_03_6, out_03_7);
-          out[19] = _mm256_packs_epi32(out_19_6, out_19_7);
-          out[11] = _mm256_packs_epi32(out_11_6, out_11_7);
-          out[27] = _mm256_packs_epi32(out_27_6, out_27_7);
+          out[5] = FDCT32_PACKS_EPI32(out_05_6, out_05_7);
+          out[21] = FDCT32_PACKS_EPI32(out_21_6, out_21_7);
+          out[13] = FDCT32_PACKS_EPI32(out_13_6, out_13_7);
+          out[29] = FDCT32_PACKS_EPI32(out_29_6, out_29_7);
+          out[3] = FDCT32_PACKS_EPI32(out_03_6, out_03_7);
+          out[19] = FDCT32_PACKS_EPI32(out_19_6, out_19_7);
+          out[11] = FDCT32_PACKS_EPI32(out_11_6, out_11_7);
+          out[27] = FDCT32_PACKS_EPI32(out_27_6, out_27_7);
         }
 #if FDCT32x32_HIGH_PRECISION
       } else {
@@ -1808,10 +1849,10 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           u[7] = _mm256_srai_epi32(u[7], 2);
 
           // Combine
-          out[0] = _mm256_packs_epi32(u[0], u[1]);
-          out[16] = _mm256_packs_epi32(u[2], u[3]);
-          out[8] = _mm256_packs_epi32(u[4], u[5]);
-          out[24] = _mm256_packs_epi32(u[6], u[7]);
+          out[0] = FDCT32_PACKS_EPI32(u[0], u[1]);
+          out[16] = FDCT32_PACKS_EPI32(u[2], u[3]);
+          out[8] = FDCT32_PACKS_EPI32(u[4], u[5]);
+          out[24] = FDCT32_PACKS_EPI32(u[6], u[7]);
         }
         {
           const __m256i k32_m08_p24 =
@@ -2016,10 +2057,10 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           u[6] = _mm256_srai_epi32(u[6], 2);
           u[7] = _mm256_srai_epi32(u[7], 2);
 
-          out[4] = _mm256_packs_epi32(u[0], u[1]);
-          out[20] = _mm256_packs_epi32(u[2], u[3]);
-          out[12] = _mm256_packs_epi32(u[4], u[5]);
-          out[28] = _mm256_packs_epi32(u[6], u[7]);
+          out[4] = FDCT32_PACKS_EPI32(u[0], u[1]);
+          out[20] = FDCT32_PACKS_EPI32(u[2], u[3]);
+          out[12] = FDCT32_PACKS_EPI32(u[4], u[5]);
+          out[28] = FDCT32_PACKS_EPI32(u[6], u[7]);
         }
         {
           lstep3[16] = _mm256_add_epi32(lstep2[18], lstep1[16]);
@@ -2342,14 +2383,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           u[14] = _mm256_srai_epi32(v[14], 2);
           u[15] = _mm256_srai_epi32(v[15], 2);
 
-          out[2] = _mm256_packs_epi32(u[0], u[1]);
-          out[18] = _mm256_packs_epi32(u[2], u[3]);
-          out[10] = _mm256_packs_epi32(u[4], u[5]);
-          out[26] = _mm256_packs_epi32(u[6], u[7]);
-          out[6] = _mm256_packs_epi32(u[8], u[9]);
-          out[22] = _mm256_packs_epi32(u[10], u[11]);
-          out[14] = _mm256_packs_epi32(u[12], u[13]);
-          out[30] = _mm256_packs_epi32(u[14], u[15]);
+          out[2] = FDCT32_PACKS_EPI32(u[0], u[1]);
+          out[18] = FDCT32_PACKS_EPI32(u[2], u[3]);
+          out[10] = FDCT32_PACKS_EPI32(u[4], u[5]);
+          out[26] = FDCT32_PACKS_EPI32(u[6], u[7]);
+          out[6] = FDCT32_PACKS_EPI32(u[8], u[9]);
+          out[22] = FDCT32_PACKS_EPI32(u[10], u[11]);
+          out[14] = FDCT32_PACKS_EPI32(u[12], u[13]);
+          out[30] = FDCT32_PACKS_EPI32(u[14], u[15]);
         }
         {
           lstep1[32] = _mm256_add_epi32(lstep3[34], lstep2[32]);
@@ -2573,14 +2614,14 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           u[14] = _mm256_srai_epi32(v[14], 2);
           u[15] = _mm256_srai_epi32(v[15], 2);
 
-          out[1] = _mm256_packs_epi32(u[0], u[1]);
-          out[17] = _mm256_packs_epi32(u[2], u[3]);
-          out[9] = _mm256_packs_epi32(u[4], u[5]);
-          out[25] = _mm256_packs_epi32(u[6], u[7]);
-          out[7] = _mm256_packs_epi32(u[8], u[9]);
-          out[23] = _mm256_packs_epi32(u[10], u[11]);
-          out[15] = _mm256_packs_epi32(u[12], u[13]);
-          out[31] = _mm256_packs_epi32(u[14], u[15]);
+          out[1] = FDCT32_PACKS_EPI32(u[0], u[1]);
+          out[17] = FDCT32_PACKS_EPI32(u[2], u[3]);
+          out[9] = FDCT32_PACKS_EPI32(u[4], u[5]);
+          out[25] = FDCT32_PACKS_EPI32(u[6], u[7]);
+          out[7] = FDCT32_PACKS_EPI32(u[8], u[9]);
+          out[23] = FDCT32_PACKS_EPI32(u[10], u[11]);
+          out[15] = FDCT32_PACKS_EPI32(u[12], u[13]);
+          out[31] = FDCT32_PACKS_EPI32(u[14], u[15]);
         }
         {
           const __m256i k32_p27_p05 =
@@ -2769,28 +2810,40 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
           u[14] = _mm256_srai_epi32(v[14], 2);
           u[15] = _mm256_srai_epi32(v[15], 2);
 
-          out[5] = _mm256_packs_epi32(u[0], u[1]);
-          out[21] = _mm256_packs_epi32(u[2], u[3]);
-          out[13] = _mm256_packs_epi32(u[4], u[5]);
-          out[29] = _mm256_packs_epi32(u[6], u[7]);
-          out[3] = _mm256_packs_epi32(u[8], u[9]);
-          out[19] = _mm256_packs_epi32(u[10], u[11]);
-          out[11] = _mm256_packs_epi32(u[12], u[13]);
-          out[27] = _mm256_packs_epi32(u[14], u[15]);
+          out[5] = FDCT32_PACKS_EPI32(u[0], u[1]);
+          out[21] = FDCT32_PACKS_EPI32(u[2], u[3]);
+          out[13] = FDCT32_PACKS_EPI32(u[4], u[5]);
+          out[29] = FDCT32_PACKS_EPI32(u[6], u[7]);
+          out[3] = FDCT32_PACKS_EPI32(u[8], u[9]);
+          out[19] = FDCT32_PACKS_EPI32(u[10], u[11]);
+          out[11] = FDCT32_PACKS_EPI32(u[12], u[13]);
+          out[27] = FDCT32_PACKS_EPI32(u[14], u[15]);
         }
       }
 #endif
       // Transpose the results, do it as four 8x8 transposes.
       {
         int transpose_block;
-        int16_t *output_currStep, *output_nextStep;
-        if (0 == pass) {
-          output_currStep = &intermediate[column_start * 32];
-          output_nextStep = &intermediate[(column_start + 8) * 32];
-        } else {
-          output_currStep = &output_org[column_start * 32];
-          output_nextStep = &output_org[(column_start + 8) * 32];
+        int16_t *interm_curr = &intermediate[column_start * 32];
+        int16_t *interm_next = &intermediate[(column_start + 8) * 32];
+        tran_low_t *out_curr = &output_org[column_start * 32];
+        tran_low_t *out_next = &output_org[(column_start + 8) * 32];
+#if DCT_HIGH_BIT_DEPTH
+        if (pass == 1) {
+          // Saturating u16 + 0x5fff maps |pre_shift| >= 8192 (0x2000,
+          // including -32768 whose abs is 0x8000) to >= 0x7fff before << 2;
+          // combined >= 0x7fff catches all saturating ops reaching
+          // +32767/-32768. If column_start == 16 overflows after
+          // column_start == 0 wrote rows 0..15, C fallback overwrites
+          // output_org assuming input and output_org do not alias.
+          const __m256i pre_shifted =
+              _mm256_adds_epu16(max_pre_shift, _mm256_set1_epi16(0x5fff));
+          if (fdct_has_saturated(_mm256_max_epu16(max_abs, pre_shifted))) {
+            vpx_highbd_fdct32x32_rd_c(input, output_org, stride);
+            return;
+          }
         }
+#endif  // DCT_HIGH_BIT_DEPTH
         for (transpose_block = 0; transpose_block < 4; ++transpose_block) {
           __m256i *this_out = &out[8 * transpose_block];
           // 00  01  02  03  04  05  06  07  08  09  10  11  12  13  14  15
@@ -2863,24 +2916,24 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
             __m256i tr2_5_0 = _mm256_cmpgt_epi16(tr2_5, kZero);
             __m256i tr2_6_0 = _mm256_cmpgt_epi16(tr2_6, kZero);
             __m256i tr2_7_0 = _mm256_cmpgt_epi16(tr2_7, kZero);
-            tr2_0 = _mm256_sub_epi16(tr2_0, tr2_0_0);
-            tr2_1 = _mm256_sub_epi16(tr2_1, tr2_1_0);
-            tr2_2 = _mm256_sub_epi16(tr2_2, tr2_2_0);
-            tr2_3 = _mm256_sub_epi16(tr2_3, tr2_3_0);
-            tr2_4 = _mm256_sub_epi16(tr2_4, tr2_4_0);
-            tr2_5 = _mm256_sub_epi16(tr2_5, tr2_5_0);
-            tr2_6 = _mm256_sub_epi16(tr2_6, tr2_6_0);
-            tr2_7 = _mm256_sub_epi16(tr2_7, tr2_7_0);
+            tr2_0 = FDCT32_SUB_EPI16(tr2_0, tr2_0_0);
+            tr2_1 = FDCT32_SUB_EPI16(tr2_1, tr2_1_0);
+            tr2_2 = FDCT32_SUB_EPI16(tr2_2, tr2_2_0);
+            tr2_3 = FDCT32_SUB_EPI16(tr2_3, tr2_3_0);
+            tr2_4 = FDCT32_SUB_EPI16(tr2_4, tr2_4_0);
+            tr2_5 = FDCT32_SUB_EPI16(tr2_5, tr2_5_0);
+            tr2_6 = FDCT32_SUB_EPI16(tr2_6, tr2_6_0);
+            tr2_7 = FDCT32_SUB_EPI16(tr2_7, tr2_7_0);
             //           ... and here.
             //           PS: also change code in vp9/encoder/vp9_dct.c
-            tr2_0 = _mm256_add_epi16(tr2_0, kOne);
-            tr2_1 = _mm256_add_epi16(tr2_1, kOne);
-            tr2_2 = _mm256_add_epi16(tr2_2, kOne);
-            tr2_3 = _mm256_add_epi16(tr2_3, kOne);
-            tr2_4 = _mm256_add_epi16(tr2_4, kOne);
-            tr2_5 = _mm256_add_epi16(tr2_5, kOne);
-            tr2_6 = _mm256_add_epi16(tr2_6, kOne);
-            tr2_7 = _mm256_add_epi16(tr2_7, kOne);
+            tr2_0 = FDCT32_ADD_EPI16(tr2_0, kOne);
+            tr2_1 = FDCT32_ADD_EPI16(tr2_1, kOne);
+            tr2_2 = FDCT32_ADD_EPI16(tr2_2, kOne);
+            tr2_3 = FDCT32_ADD_EPI16(tr2_3, kOne);
+            tr2_4 = FDCT32_ADD_EPI16(tr2_4, kOne);
+            tr2_5 = FDCT32_ADD_EPI16(tr2_5, kOne);
+            tr2_6 = FDCT32_ADD_EPI16(tr2_6, kOne);
+            tr2_7 = FDCT32_ADD_EPI16(tr2_7, kOne);
             tr2_0 = _mm256_srai_epi16(tr2_0, 2);
             tr2_1 = _mm256_srai_epi16(tr2_1, 2);
             tr2_2 = _mm256_srai_epi16(tr2_2, 2);
@@ -2890,46 +2943,25 @@ void FDCT32x32_2D_AVX2(const int16_t *input, int16_t *output_org, int stride) {
             tr2_6 = _mm256_srai_epi16(tr2_6, 2);
             tr2_7 = _mm256_srai_epi16(tr2_7, 2);
           }
-          // Note: even though all these stores are aligned, using the aligned
-          //       intrinsic make the code slightly slower.
-          _mm_storeu_si128((__m128i *)(output_currStep + 0 * 32),
-                           _mm256_castsi256_si128(tr2_0));
-          _mm_storeu_si128((__m128i *)(output_currStep + 1 * 32),
-                           _mm256_castsi256_si128(tr2_1));
-          _mm_storeu_si128((__m128i *)(output_currStep + 2 * 32),
-                           _mm256_castsi256_si128(tr2_2));
-          _mm_storeu_si128((__m128i *)(output_currStep + 3 * 32),
-                           _mm256_castsi256_si128(tr2_3));
-          _mm_storeu_si128((__m128i *)(output_currStep + 4 * 32),
-                           _mm256_castsi256_si128(tr2_4));
-          _mm_storeu_si128((__m128i *)(output_currStep + 5 * 32),
-                           _mm256_castsi256_si128(tr2_5));
-          _mm_storeu_si128((__m128i *)(output_currStep + 6 * 32),
-                           _mm256_castsi256_si128(tr2_6));
-          _mm_storeu_si128((__m128i *)(output_currStep + 7 * 32),
-                           _mm256_castsi256_si128(tr2_7));
-
-          _mm_storeu_si128((__m128i *)(output_nextStep + 0 * 32),
-                           _mm256_extractf128_si256(tr2_0, 1));
-          _mm_storeu_si128((__m128i *)(output_nextStep + 1 * 32),
-                           _mm256_extractf128_si256(tr2_1, 1));
-          _mm_storeu_si128((__m128i *)(output_nextStep + 2 * 32),
-                           _mm256_extractf128_si256(tr2_2, 1));
-          _mm_storeu_si128((__m128i *)(output_nextStep + 3 * 32),
-                           _mm256_extractf128_si256(tr2_3, 1));
-          _mm_storeu_si128((__m128i *)(output_nextStep + 4 * 32),
-                           _mm256_extractf128_si256(tr2_4, 1));
-          _mm_storeu_si128((__m128i *)(output_nextStep + 5 * 32),
-                           _mm256_extractf128_si256(tr2_5, 1));
-          _mm_storeu_si128((__m128i *)(output_nextStep + 6 * 32),
-                           _mm256_extractf128_si256(tr2_6, 1));
-          _mm_storeu_si128((__m128i *)(output_nextStep + 7 * 32),
-                           _mm256_extractf128_si256(tr2_7, 1));
-          // Process next 8x8
-          output_currStep += 8;
-          output_nextStep += 8;
+          if (0 == pass) {
+            STORE_FDCT32_8X8(store_fdct32_row16_avx2, interm_curr, interm_next,
+                             tr2_0, tr2_1, tr2_2, tr2_3, tr2_4, tr2_5, tr2_6,
+                             tr2_7);
+          } else {
+            STORE_FDCT32_8X8(store_fdct32_row_tran_low_avx2, out_curr, out_next,
+                             tr2_0, tr2_1, tr2_2, tr2_3, tr2_4, tr2_5, tr2_6,
+                             tr2_7);
+          }
         }
       }
     }
   }
 }  // NOLINT
+
+#undef STORE_FDCT32_8X8
+#undef FDCT32_STAGE1_ADD
+#undef FDCT32_STAGE1_SUB
+#undef FDCT32_ADD_EPI16
+#undef FDCT32_SUB_EPI16
+#undef FDCT32_PACKS_EPI32
+#undef FDCT32_SLLI2_EPI16

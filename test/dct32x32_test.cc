@@ -575,6 +575,168 @@ INSTANTIATE_TEST_SUITE_P(
                    VPX_BITS_8, 16, 6225)));
 #endif  // HAVE_AVX2 && !CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 
+#if HAVE_AVX2 && CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
+TEST(AVX2, HighbdFdct32x32RdExtremeRange) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int16_t kExtremes[] = { 32767, -32767, -32768, 32766, 8192, -8192,
+                                8191,  -8191,  4095,   -4095, 1023, -1023 };
+  const int kNumExtremes =
+      static_cast<int>(sizeof(kExtremes) / sizeof(kExtremes[0]));
+  DECLARE_ALIGNED(32, tran_low_t, out_ref[kNumCoeffs]);
+  DECLARE_ALIGNED(32, tran_low_t, out_avx2[kNumCoeffs]);
+  auto check_highbd = [&](const int16_t *in, int stride) {
+    memset(out_avx2, 0x5a, sizeof(out_avx2));
+    vpx_highbd_fdct32x32_rd_c(in, out_ref, stride);
+    ASM_REGISTER_STATE_CHECK(
+        vpx_highbd_fdct32x32_rd_avx2(in, out_avx2, stride));
+    for (int j = 0; j < kNumCoeffs; ++j) EXPECT_EQ(out_avx2[j], out_ref[j]);
+  };
+
+  for (int stride : { 32, 40, 64 }) {
+    DECLARE_ALIGNED(32, int16_t, in[32 * 64]);
+    for (int e = 0; e < kNumExtremes + 60; ++e) {
+      SCOPED_TRACE(::testing::Message()
+                   << "stride=" << stride << " case=extreme_e=" << e);
+      for (int i = 0; i < 32 * stride; ++i) {
+        if (e < kNumExtremes) {
+          in[i] = kExtremes[e];
+        } else if (e < kNumExtremes + 20) {
+          in[i] = static_cast<int16_t>((rnd.Rand16() & 1023) -
+                                       (rnd.Rand16() & 1023));
+        } else if (e < kNumExtremes + 40) {
+          in[i] = static_cast<int16_t>((rnd.Rand16() & 4095) -
+                                       (rnd.Rand16() & 4095));
+        } else {
+          in[i] = e < kNumExtremes + 50 ? kExtremes[rnd.Rand8() % kNumExtremes]
+                                        : static_cast<int16_t>(rnd.Rand16());
+        }
+      }
+      check_highbd(in, stride);
+    }
+
+    // Single-element pre-shift/signed-min bounds in col < 16 and col >= 16.
+    for (int16_t val : { int16_t{ 8191 }, int16_t{ -8191 }, int16_t{ 8192 },
+                         int16_t{ -8192 }, int16_t{ -32768 } }) {
+      for (int pos :
+           { 0, 15 * stride + 15, 16, 16 * stride + 20, 31 * stride + 31 }) {
+        SCOPED_TRACE(::testing::Message()
+                     << "stride=" << stride << " case=single_val=" << val
+                     << " pos=" << pos);
+        memset(in, 0, sizeof(in));
+        in[pos] = val;
+        check_highbd(in, stride);
+      }
+    }
+
+    // Stage-1 pair addition/subtraction boundary (|ina|, |inb| < 8192 crossing
+    // 8191/8192) and Stage-1 saturation (+/-20000) on rows 0 and 31.
+    const struct {
+      int16_t ina;
+      int16_t inb;
+    } kStage1Pairs[] = {
+      { 4096, 4095 },    { 4096, 4096 },    { -4096, -4096 },
+      { 4096, -4096 },   { 20000, 20000 },  { -20000, -20000 },
+      { 20000, -20000 }, { -20000, 20000 },
+    };
+    for (const auto &pair : kStage1Pairs) {
+      for (int col : { 0, 16 }) {
+        SCOPED_TRACE(::testing::Message()
+                     << "stride=" << stride << " case=stage1_pair ina="
+                     << pair.ina << " inb=" << pair.inb << " col=" << col);
+        memset(in, 0, sizeof(in));
+        in[0 * stride + col] = pair.ina;
+        in[31 * stride + col] = pair.inb;
+        check_highbd(in, stride);
+      }
+    }
+
+    // Pass-1-only overflow: |in| <= 8191 fits pass-0 int16_t, overflows pass-1.
+    for (int16_t val : { int16_t{ 300 }, int16_t{ -300 }, int16_t{ 360 } }) {
+      SCOPED_TRACE(::testing::Message() << "stride=" << stride
+                                        << " case=pass1_overflow_val=" << val);
+      for (int i = 0; i < 32 * stride; ++i) in[i] = val;
+      check_highbd(in, stride);
+    }
+
+    // Deterministic pass == 1, column_start == 16 post-partial-write
+    // overwrite: alternating +/-360 rows produce nonzero odd vertical
+    // frequencies whose pass-1 coefficients stay within int16_t during
+    // column_start == 0 (partially writing rows 0..15) before overflowing
+    // on column_start == 16, verifying full C fallback overwrite.
+    {
+      SCOPED_TRACE(::testing::Message()
+                   << "stride=" << stride << " case=pass1_col16_overwrite");
+      for (int r = 0; r < 32; ++r) {
+        const int16_t row_val = (r & 1) ? 360 : -360;
+        for (int c = 0; c < stride; ++c) in[r * stride + c] = row_val;
+      }
+      check_highbd(in, stride);
+    }
+
+    // Padding isolation & 8-bit HighBD parity for stride > 32.
+    if (stride > 32) {
+      {
+        SCOPED_TRACE(::testing::Message()
+                     << "stride=" << stride << " case=padding_highbd");
+        for (int r = 0; r < 32; ++r) {
+          for (int c = 0; c < 32; ++c) {
+            in[r * stride + c] = static_cast<int16_t>((rnd.Rand16() & 1023) -
+                                                      (rnd.Rand16() & 1023));
+          }
+          for (int c = 32; c < stride; ++c) {
+            in[r * stride + c] = (c & 1) ? 32767 : -32768;
+          }
+        }
+        check_highbd(in, stride);
+      }
+
+      {
+        SCOPED_TRACE(::testing::Message()
+                     << "stride=" << stride << " case=padding_8bit_rd");
+        for (int r = 0; r < 32; ++r) {
+          for (int c = 0; c < 32; ++c) {
+            in[r * stride + c] = static_cast<int16_t>(
+                static_cast<int>(rnd.Rand8()) - static_cast<int>(rnd.Rand8()));
+          }
+          for (int c = 32; c < stride; ++c) {
+            in[r * stride + c] = (c & 1) ? -32768 : 32767;
+          }
+        }
+        memset(out_avx2, 0x5a, sizeof(out_avx2));
+        vpx_fdct32x32_rd_c(in, out_ref, stride);
+        ASM_REGISTER_STATE_CHECK(vpx_fdct32x32_rd_avx2(in, out_avx2, stride));
+        for (int j = 0; j < kNumCoeffs; ++j) EXPECT_EQ(out_avx2[j], out_ref[j]);
+      }
+
+      {
+        SCOPED_TRACE(::testing::Message()
+                     << "stride=" << stride << " case=padding_8bit_fdct");
+        for (int r = 0; r < 32; ++r) {
+          for (int c = 32; c < stride; ++c) {
+            in[r * stride + c] = (c & 1) ? 32767 : -32768;
+          }
+        }
+        memset(out_avx2, 0x5a, sizeof(out_avx2));
+        vpx_fdct32x32_c(in, out_ref, stride);
+        ASM_REGISTER_STATE_CHECK(vpx_fdct32x32_avx2(in, out_avx2, stride));
+        for (int j = 0; j < kNumCoeffs; ++j) EXPECT_EQ(out_avx2[j], out_ref[j]);
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, Trans32x32Test,
+    ::testing::Values(make_tuple(&vpx_highbd_fdct32x32_rd_avx2, &idct32x32_10,
+                                 1, VPX_BITS_10),
+                      make_tuple(&vpx_highbd_fdct32x32_rd_avx2, &idct32x32_12,
+                                 1, VPX_BITS_12),
+                      make_tuple(&vpx_fdct32x32_avx2, &vpx_idct32x32_1024_add_c,
+                                 0, VPX_BITS_8),
+                      make_tuple(&vpx_fdct32x32_rd_avx2,
+                                 &vpx_idct32x32_1024_add_c, 1, VPX_BITS_8)));
+#endif  // HAVE_AVX2 && CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
+
 #if HAVE_MSA && !CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 INSTANTIATE_TEST_SUITE_P(
     MSA, Trans32x32Test,

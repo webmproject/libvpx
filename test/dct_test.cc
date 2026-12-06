@@ -524,10 +524,9 @@ static const FuncInfo dct_avx2_func_info[] = {
 #if CONFIG_VP9_HIGHBITDEPTH
   { &fdct_wrapper<vpx_highbd_fdct16x16_avx2>,
     &highbd_idct_wrapper<vpx_highbd_idct16x16_256_add_sse2>, 16, 2 },
-#else
+#endif  // CONFIG_VP9_HIGHBITDEPTH
   { &fdct_wrapper<vpx_fdct32x32_avx2>,
     &idct_wrapper<vpx_idct32x32_1024_add_sse2>, 32, 1 },
-#endif  // CONFIG_VP9_HIGHBITDEPTH
   { &fdct_wrapper<vpx_fdct16x16_avx2>,
     &idct_wrapper<vpx_idct16x16_256_add_sse2>, 16, 1 }
 };
