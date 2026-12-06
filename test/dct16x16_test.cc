@@ -964,6 +964,104 @@ INSTANTIATE_TEST_SUITE_P(AVX2, InvTrans16x16DCT,
                              &vpx_idct16x16_256_add_avx2, 6225, VPX_BITS_8)));
 #endif  // HAVE_AVX2 && !CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 
+#if HAVE_AVX2 && CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
+TEST(AVX2, HighbdFdct16x16ExtremeRange) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  const int16_t kExtremes[] = { 32767, -32767, -32768, 32766, 8192, -8192,
+                                8191,  -8191,  4095,   -4095, 1023, -1023 };
+  const int kNumExtremes =
+      static_cast<int>(sizeof(kExtremes) / sizeof(kExtremes[0]));
+  DECLARE_ALIGNED(32, tran_low_t, out_ref[kNumCoeffs]);
+  DECLARE_ALIGNED(32, tran_low_t, out_avx2[kNumCoeffs]);
+  auto check_highbd = [&](const int16_t *in, int stride) {
+    memset(out_avx2, 0x5a, sizeof(out_avx2));
+    vpx_highbd_fdct16x16_c(in, out_ref, stride);
+    ASM_REGISTER_STATE_CHECK(vpx_highbd_fdct16x16_avx2(in, out_avx2, stride));
+    for (int j = 0; j < kNumCoeffs; ++j) EXPECT_EQ(out_avx2[j], out_ref[j]);
+  };
+
+  for (int stride : { 16, 24, 32 }) {
+    DECLARE_ALIGNED(32, int16_t, in[16 * 32]);
+    for (int e = 0; e < kNumExtremes + 50; ++e) {
+      SCOPED_TRACE(::testing::Message()
+                   << "stride=" << stride << " case=extreme_e=" << e);
+      for (int i = 0; i < 16 * stride; ++i) {
+        in[i] = e < kNumExtremes ? kExtremes[e]
+                                 : (e < kNumExtremes + 25
+                                        ? kExtremes[rnd.Rand8() % kNumExtremes]
+                                        : static_cast<int16_t>(rnd.Rand16()));
+      }
+      check_highbd(in, stride);
+    }
+
+    // Single-element pre-shift / signed-min bounds (8192, -8192, -32768).
+    for (int16_t val : { int16_t{ 8191 }, int16_t{ -8191 }, int16_t{ 8192 },
+                         int16_t{ -8192 }, int16_t{ -32768 } }) {
+      for (int pos : { 0, 7 * stride + 8, 15 * stride + 15 }) {
+        SCOPED_TRACE(::testing::Message()
+                     << "stride=" << stride << " case=single_val=" << val
+                     << " pos=" << pos);
+        memset(in, 0, sizeof(in));
+        in[pos] = val;
+        check_highbd(in, stride);
+      }
+    }
+
+    // Pass-1-only overflow: |in| <= 8191 fits pass-0 int16_t, overflows pass-1.
+    for (int16_t val : { int16_t{ 600 }, int16_t{ -600 }, int16_t{ 724 } }) {
+      SCOPED_TRACE(::testing::Message() << "stride=" << stride
+                                        << " case=pass1_overflow_val=" << val);
+      for (int i = 0; i < 16 * stride; ++i) in[i] = val;
+      check_highbd(in, stride);
+    }
+
+    // Padding isolation for stride > 16 across HighBD and 8-bit HighBD modes.
+    if (stride > 16) {
+      {
+        SCOPED_TRACE(::testing::Message()
+                     << "stride=" << stride << " case=padding_highbd");
+        for (int r = 0; r < 16; ++r) {
+          for (int c = 0; c < 16; ++c) {
+            in[r * stride + c] = static_cast<int16_t>((rnd.Rand16() & 1023) -
+                                                      (rnd.Rand16() & 1023));
+          }
+          for (int c = 16; c < stride; ++c) {
+            in[r * stride + c] = (c & 1) ? 32767 : -32768;
+          }
+        }
+        check_highbd(in, stride);
+      }
+
+      {
+        SCOPED_TRACE(::testing::Message()
+                     << "stride=" << stride << " case=padding_8bit");
+        for (int r = 0; r < 16; ++r) {
+          for (int c = 0; c < 16; ++c) {
+            in[r * stride + c] = static_cast<int16_t>(
+                static_cast<int>(rnd.Rand8()) - static_cast<int>(rnd.Rand8()));
+          }
+          for (int c = 16; c < stride; ++c) {
+            in[r * stride + c] = (c & 1) ? -32768 : 32767;
+          }
+        }
+        memset(out_avx2, 0x5a, sizeof(out_avx2));
+        vpx_fdct16x16_c(in, out_ref, stride);
+        ASM_REGISTER_STATE_CHECK(vpx_fdct16x16_avx2(in, out_avx2, stride));
+        for (int j = 0; j < kNumCoeffs; ++j) EXPECT_EQ(out_avx2[j], out_ref[j]);
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, Trans16x16DCT,
+    ::testing::Values(
+        make_tuple(&vpx_highbd_fdct16x16_avx2, &idct16x16_10, 0, VPX_BITS_10),
+        make_tuple(&vpx_highbd_fdct16x16_avx2, &idct16x16_12, 0, VPX_BITS_12),
+        make_tuple(&vpx_fdct16x16_avx2, &vpx_idct16x16_256_add_c, 0,
+                   VPX_BITS_8)));
+#endif  // HAVE_AVX2 && CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
+
 #if HAVE_SSE2 && CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 INSTANTIATE_TEST_SUITE_P(
     SSE2, Trans16x16DCT,
