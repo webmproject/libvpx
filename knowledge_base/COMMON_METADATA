@@ -152,4 +152,58 @@ agentic_review {
     path_expression: "vpx_dsp/(?:.*/)?[^/]*\\.(?:cc|cpp|h|hpp|mm)"
     rules: "knowledge_base/rules/vpx_dsp/use-transform-shift-constants-over-literals.md"
   }
+  capability_groups {
+    path_expression: "vp8/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h)"
+    path_expression: "vp8/encoder/.*"
+    path_expression: "vp9/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h)"
+    path_expression: "vp9/encoder/.*"
+    rules: "knowledge_base/rules/vp8/apply-rate-control-overflow-fixes-to-counterpart-routines.md"
+  }
+  capability_groups {
+    path_expression: "vp8/common/(?:.*/)?[^/]*\\.(?:cc|cpp|h|hpp|mm)"
+    path_expression: "vp9/common/(?:.*/)?[^/]*\\.(?:cc|cpp|h|hpp|mm)"
+    rules: "knowledge_base/rules/vp8/keep-encoder-decoder-specific-types-out-of-common.md"
+  }
+  capability_groups {
+    path_expression: "vp8/.*"
+    path_expression: "vp9/.*"
+    rules: "knowledge_base/rules/vp8/symmetric-cpu-used-range-check.md"
+  }
+  capability_groups {
+    path_expression: "examples/.*"
+    path_expression: "test/.*"
+    path_expression: "vp8/.*"
+    path_expression: "vp9/.*"
+    rules: "knowledge_base/rules/vp8/use-vp8-vp9-zero-macros.md"
+  }
+  capability_groups {
+    path_expression: "vp9/encoder/.*"
+    rules: "knowledge_base/rules/vp9/configure-speed-heuristics-in-speed-features.md"
+    rules: "knowledge_base/rules/vp9/differentiate-layer-depth-for-gf-vs-overlay-update.md"
+    rules: "knowledge_base/rules/vp9/support-updating-arbitrary-svc-reference-buffer-slots.md"
+    rules: "knowledge_base/rules/vp9/validate-simulcast-layer-limits.md"
+  }
+  capability_groups {
+    path_expression: "vp9/(?:.*/)?[^/]*\\.(?:cc|cpp|h|hpp|mm)"
+    rules: "knowledge_base/rules/vp9/guard-external-buffer-release-callbacks.md"
+  }
+  capability_groups {
+    path_expression: "vp9/encoder/(?:.*/)?[^/]*\\.(?:cc|cpp|h|hpp|mm)"
+    path_expression: "vp9/vp9_cx_iface\\.c"
+    rules: "knowledge_base/rules/vp9/guard-svc-state-with-use-svc.md"
+  }
+  capability_groups {
+    path_expression: "vp8/encoder/.*"
+    path_expression: "vp9/encoder/.*"
+    rules: "knowledge_base/rules/vp9/place-rate-control-logic-in-ratectrl-module.md"
+  }
+  capability_groups {
+    path_expression: "vp9/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h)"
+    path_expression: "vp9/encoder/.*"
+    rules: "knowledge_base/rules/vp9/sync-mirrored-rate-control-heuristics.md"
+  }
+  capability_groups {
+    path_expression: "vp9/encoder/(?:.*/)?[^/]*\\.(?:c|cc|cpp|h)"
+    rules: "knowledge_base/rules/vp9/sync-svc-reference-flags-and-buffer-indices.md"
+  }
 }
