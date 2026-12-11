@@ -92,6 +92,11 @@ vpx_codec_err_t vpx_codec_enc_init_multi_ver(
 #endif
     void *mem_loc;
 
+    // Zero all contexts so ctx[i].iface and ctx[i].priv are NULL before
+    // validation or initialization, keeping the error cleanup path safe even
+    // for uninitialized caller arrays.
+    memset(ctx, 0, sizeof(*ctx) * num_enc);
+
     if (iface->enc.mr_get_mem_loc == NULL) return VPX_CODEC_INCAPABLE;
 
     if (!(res = iface->enc.mr_get_mem_loc(cfg, &mem_loc))) {

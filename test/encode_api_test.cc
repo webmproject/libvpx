@@ -1450,6 +1450,57 @@ TEST(EncodeAPI, MultiResEncode) {
   }
 }
 
+#if CONFIG_VP8_ENCODER
+// Regression test: vpx_codec_enc_init_multi() must not dereference garbage
+// pointers in an uninitialized vpx_codec_ctx_t when rejecting an invalid
+// down-sampling factor (for either i == 0 or i > 0).
+// Bug: 594841956.
+TEST(EncodeAPI, MultiResInitInvalidDsfUninitializedCtx) {
+  vpx_codec_iface_t *const iface = vpx_codec_vp8_cx();
+  vpx_codec_enc_cfg_t default_cfg;
+  ASSERT_EQ(vpx_codec_enc_config_default(iface, &default_cfg, 0), VPX_CODEC_OK);
+
+  const vpx_rational_t kInvalidDsfs[] = {
+    { 1, 2 },     // den > num
+    { 0, 1 },     // num < 1
+    { 4097, 1 },  // num > 4096
+    { 1, 0 },     // den < 1
+    { -1, 1 },    // num < 1 (negative)
+    { 2, -1 },    // den < 1 (negative)
+  };
+
+  for (const vpx_rational_t &dsf : kInvalidDsfs) {
+    vpx_codec_ctx_t enc;
+    memset(&enc, 0x41, sizeof(enc));
+    EXPECT_EQ(vpx_codec_enc_init_multi(&enc, iface, &default_cfg, 1, 0, &dsf),
+              VPX_CODEC_INVALID_PARAM);
+    EXPECT_EQ(vpx_codec_error_detail(&enc), nullptr);
+    EXPECT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_ERROR);
+  }
+
+  // Also test multi-encoder arrays where either the first or a later encoder
+  // has an invalid down-sampling factor.
+  vpx_codec_enc_cfg_t cfg[2] = { default_cfg, default_cfg };
+  cfg[1].g_w = default_cfg.g_w / 2;
+  cfg[1].g_h = default_cfg.g_h / 2;
+
+  const vpx_rational_t kMultiInvalidDsfs[][2] = {
+    { { 1, 2 }, { 1, 1 } },  // invalid at i == 0
+    { { 2, 1 }, { 1, 2 } },  // invalid at i == 1
+  };
+  for (const auto &dsf : kMultiInvalidDsfs) {
+    vpx_codec_ctx_t enc[2];
+    memset(enc, 0x41, sizeof(enc));
+    EXPECT_EQ(vpx_codec_enc_init_multi(enc, iface, cfg, 2, 0, dsf),
+              VPX_CODEC_INVALID_PARAM);
+    EXPECT_EQ(vpx_codec_error_detail(&enc[0]), nullptr);
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_EQ(vpx_codec_destroy(&enc[i]), VPX_CODEC_ERROR);
+    }
+  }
+}
+#endif  // CONFIG_VP8_ENCODER
+
 #if CONFIG_VP8_ENCODER && CONFIG_MULTI_RES_ENCODING
 // Regression test for an off-by-one in vpx_codec_encode()'s multi-resolution
 // loop: when the *first* iteration (highest-index encoder, smallest stream)
