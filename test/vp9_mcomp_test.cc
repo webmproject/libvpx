@@ -14,14 +14,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "gtest/gtest.h"
 
 #include "./vp9_rtcd.h"
 #include "test/register_state_check.h"
 #include "vp9/common/vp9_entropymv.h"
+#include "vp9/common/vp9_scale.h"
 #include "vp9/encoder/vp9_encoder.h"
 #include "vp9/encoder/vp9_mcomp.h"
+#include "vp9/encoder/vp9_speed_features.h"
 #include "vpx_config.h"
 #include "vpx_ports/compiler_attributes.h"
 
@@ -1201,6 +1204,411 @@ TEST_F(MeshSearchTest, RandomizedDifferentialMatchesReference) {
 
     ASSERT_EQ(got_mv.row, exp_mv.row) << "mesh trial=" << trial;
     ASSERT_EQ(got_mv.col, exp_mv.col) << "mesh trial=" << trial;
+  }
+}
+
+struct SubpelProbe {
+  int row;
+  int col;
+  bool operator==(const SubpelProbe &other) const {
+    return row == other.row && col == other.col;
+  }
+};
+
+struct MockSubpelState {
+  static constexpr int kPreStride = 128;
+  static constexpr int kPreRows = 128;
+  static constexpr int kCenter = 64;
+  static constexpr int kOrigin = kCenter * kPreStride + kCenter;
+  static constexpr int kSubRange = 64;
+  static constexpr int kSubSize = 2 * kSubRange + 1;
+
+  uint8_t src_buf[16 * 16];
+  uint8_t pre_buf[kPreRows * kPreStride];
+  uint8_t *origin_ptr;
+  unsigned int grid[kSubSize][kSubSize];
+  std::vector<SubpelProbe> probes;
+  int last_convolve_r;
+  int last_convolve_c;
+  bool has_last_convolve;
+};
+
+MockSubpelState *g_mock_subpel = nullptr;
+
+unsigned int LookupSubpelGrid(int r_q3, int c_q3) {
+  if (g_mock_subpel == nullptr) {
+    ADD_FAILURE() << "g_mock_subpel is null";
+    return 0u;
+  }
+  if (r_q3 < -MockSubpelState::kSubRange || r_q3 > MockSubpelState::kSubRange ||
+      c_q3 < -MockSubpelState::kSubRange || c_q3 > MockSubpelState::kSubRange) {
+    ADD_FAILURE() << "Out-of-bounds subpel lookup: (" << r_q3 << ", " << c_q3
+                  << ")";
+    return 0u;
+  }
+  g_mock_subpel->probes.push_back({ r_q3, c_q3 });
+  return g_mock_subpel->grid[MockSubpelState::kSubRange + r_q3]
+                            [MockSubpelState::kSubRange + c_q3];
+}
+
+void PreBufOffsetToPel(const uint8_t *ptr, int *int_r, int *int_c) {
+  if (g_mock_subpel == nullptr) {
+    ADD_FAILURE() << "g_mock_subpel is null";
+    *int_r = 0;
+    *int_c = 0;
+    return;
+  }
+  const std::ptrdiff_t off = ptr - g_mock_subpel->pre_buf;
+  if (off < 0 ||
+      off >= MockSubpelState::kPreRows * MockSubpelState::kPreStride) {
+    ADD_FAILURE() << "Out-of-bounds pre_buf pointer offset=" << off;
+    *int_r = 0;
+    *int_c = 0;
+    return;
+  }
+  *int_r = static_cast<int>(off / MockSubpelState::kPreStride) -
+           MockSubpelState::kCenter;
+  *int_c = static_cast<int>(off % MockSubpelState::kPreStride) -
+           MockSubpelState::kCenter;
+}
+
+void MockSubpelConvolve(const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,
+                        ptrdiff_t dst_stride, const InterpKernel *filter,
+                        int x0_q4, int x_step_q4, int y0_q4, int y_step_q4,
+                        int w, int h) {
+  (void)src_stride;
+  (void)filter;
+  (void)x_step_q4;
+  (void)y_step_q4;
+  if (g_mock_subpel == nullptr) {
+    ADD_FAILURE() << "g_mock_subpel is null";
+    return;
+  }
+  int int_r = 0;
+  int int_c = 0;
+  PreBufOffsetToPel(src, &int_r, &int_c);
+  g_mock_subpel->last_convolve_r = int_r * 8 + (y0_q4 >> 1);
+  g_mock_subpel->last_convolve_c = int_c * 8 + (x0_q4 >> 1);
+  g_mock_subpel->has_last_convolve = true;
+  for (int row = 0; row < h; ++row) {
+    std::memset(dst + row * dst_stride, 0, static_cast<size_t>(w));
+  }
+}
+
+unsigned int MockSubpelVf(const uint8_t *src_ptr, int src_stride,
+                          const uint8_t *ref_ptr, int ref_stride,
+                          unsigned int *sse) {
+  (void)src_stride;
+  (void)ref_ptr;
+  (void)ref_stride;
+  int r_q3 = 0;
+  int c_q3 = 0;
+  if (g_mock_subpel != nullptr && g_mock_subpel->has_last_convolve) {
+    r_q3 = g_mock_subpel->last_convolve_r;
+    c_q3 = g_mock_subpel->last_convolve_c;
+    g_mock_subpel->has_last_convolve = false;
+  } else {
+    int int_r = 0;
+    int int_c = 0;
+    PreBufOffsetToPel(src_ptr, &int_r, &int_c);
+    r_q3 = int_r * 8;
+    c_q3 = int_c * 8;
+  }
+  const unsigned int err = LookupSubpelGrid(r_q3, c_q3);
+  *sse = err;
+  return err;
+}
+
+unsigned int MockSubpelSvf(const uint8_t *src_ptr, int src_stride, int x_offset,
+                           int y_offset, const uint8_t *ref_ptr, int ref_stride,
+                           unsigned int *sse) {
+  (void)src_stride;
+  (void)ref_ptr;
+  (void)ref_stride;
+  int int_r = 0;
+  int int_c = 0;
+  PreBufOffsetToPel(src_ptr, &int_r, &int_c);
+  const unsigned int err =
+      LookupSubpelGrid(int_r * 8 + y_offset, int_c * 8 + x_offset);
+  *sse = err;
+  return err;
+}
+
+struct MockSubpelFixture {
+  MockSubpelState state;
+  MACROBLOCK x;
+  YV12_BUFFER_CONFIG cur_buf;
+  struct scale_factors sf;
+  vp9_variance_fn_ptr_t vfp;
+  int cost_r[2 * MV_MAX];
+  int cost_c[2 * MV_MAX];
+  int *mvcost[2];
+  int mvjcost[MV_JOINTS];
+
+  MockSubpelFixture() : state() {
+    std::memset(&x, 0, sizeof(x));
+    std::memset(&cur_buf, 0, sizeof(cur_buf));
+    std::memset(&sf, 0, sizeof(sf));
+    std::memset(&vfp, 0, sizeof(vfp));
+    std::memset(cost_r, 0, sizeof(cost_r));
+    std::memset(cost_c, 0, sizeof(cost_c));
+    std::memset(mvjcost, 0, sizeof(mvjcost));
+    mvcost[0] = &cost_r[MV_MAX];
+    mvcost[1] = &cost_c[MV_MAX];
+
+    for (auto &row : state.grid) {
+      for (unsigned int &cell : row) cell = 10000u;
+    }
+    state.origin_ptr = &state.pre_buf[MockSubpelState::kOrigin];
+
+    x.plane[0].src.buf = state.src_buf;
+    x.plane[0].src.stride = 16;
+    x.e_mbd.plane[0].pre[0].buf = state.origin_ptr;
+    x.e_mbd.plane[0].pre[0].stride = MockSubpelState::kPreStride;
+    x.e_mbd.cur_buf = &cur_buf;
+    x.mv_limits.col_min = -32;
+    x.mv_limits.col_max = 32;
+    x.mv_limits.row_min = -32;
+    x.mv_limits.row_max = 32;
+
+#if CONFIG_VP9_HIGHBITDEPTH
+    vp9_setup_scale_factors_for_frame(&sf, 64, 64, 64, 64, 0);
+#else
+    vp9_setup_scale_factors_for_frame(&sf, 64, 64, 64, 64);
+#endif
+    for (int hx = 0; hx < 2; ++hx) {
+      for (int vy = 0; vy < 2; ++vy) {
+        sf.predict[hx][vy][0] = MockSubpelConvolve;
+      }
+    }
+    x.me_sf = &sf;
+
+    vfp.vf = MockSubpelVf;
+    vfp.svf = MockSubpelSvf;
+    g_mock_subpel = &state;
+  }
+
+  ~MockSubpelFixture() {
+    if (g_mock_subpel == &state) g_mock_subpel = nullptr;
+  }
+
+  void SetErr(int r_q3, int c_q3, unsigned int err) {
+    state.grid[MockSubpelState::kSubRange + r_q3]
+              [MockSubpelState::kSubRange + c_q3] = err;
+  }
+
+  uint32_t RunSubpelTree(MV *bestmv, const MV *ref_mv, int iters_per_step,
+                         int use_accurate_subpel_search, uint32_t *distortion,
+                         uint32_t *sse1) {
+    state.probes.clear();
+    state.has_last_convolve = false;
+    return vp9_find_best_sub_pixel_tree(
+        &x, bestmv, ref_mv, /*allow_hp=*/1, /*error_per_bit=*/0, &vfp,
+        /*forced_stop=*/2, iters_per_step, /*cost_list=*/nullptr, mvjcost,
+        mvcost, distortion, sse1, /*second_pred=*/nullptr, /*w=*/8, /*h=*/8,
+        use_accurate_subpel_search);
+  }
+};
+
+class MotionVectorSubPelTest : public ::testing::Test {
+ protected:
+  void SetUp() override { fixture_.reset(new MockSubpelFixture()); }
+
+  void TearDown() override { fixture_.reset(); }
+
+  MockSubpelFixture &f() { return *fixture_; }
+
+ private:
+  std::unique_ptr<MockSubpelFixture> fixture_;
+};
+
+TEST_F(MotionVectorSubPelTest, ItersPerStepZeroOneTwoOrthoStep) {
+  MockSubpelFixture &fix = f();
+  const MV ref = { 0, 0 };
+
+  for (int accurate :
+       { static_cast<int>(USE_2_TAPS), static_cast<int>(USE_4_TAPS) }) {
+    // Subcase 1: best_idx == 1 (0, +4) wins first level; kr flips from -4
+    // to +4 so second-level probes (+4, +4), (0, +8), (+4, +8).
+    fix.SetErr(0, 0, 1000);
+    fix.SetErr(0, -4, 900);
+    fix.SetErr(0, 4, 500);
+    fix.SetErr(-4, 0, 800);
+    fix.SetErr(4, 0, 900);
+    fix.SetErr(-4, 4, 600);
+    fix.SetErr(4, 4, 480);
+    fix.SetErr(0, 8, 450);
+    fix.SetErr(4, 8, 400);
+
+    for (int iters : { 0, 1, 2 }) {
+      MV best = { 0, 0 };
+      uint32_t dist = 0;
+      uint32_t sse = 0;
+      const uint32_t err =
+          fix.RunSubpelTree(&best, &ref, iters, accurate, &dist, &sse);
+      std::vector<SubpelProbe> expected = { { 0, 0 },  { 0, -4 }, { 0, 4 },
+                                            { -4, 0 }, { 4, 0 },  { -4, 4 } };
+      if (iters == 0) {
+        EXPECT_EQ(err, 500u);
+        EXPECT_EQ(best.row, 0);
+        EXPECT_EQ(best.col, 4);
+      } else if (iters == 1) {
+        expected.push_back({ 4, 4 });
+        EXPECT_EQ(err, 480u);
+        EXPECT_EQ(best.row, 4);
+        EXPECT_EQ(best.col, 4);
+      } else {
+        expected.push_back({ 4, 4 });
+        expected.push_back({ 0, 8 });
+        expected.push_back({ 4, 8 });
+        EXPECT_EQ(err, 400u);
+        EXPECT_EQ(best.row, 4);
+        EXPECT_EQ(best.col, 8);
+      }
+      EXPECT_EQ(dist, err);
+      EXPECT_EQ(sse, err);
+      EXPECT_EQ(fix.state.probes, expected)
+          << "accurate=" << accurate << " iters=" << iters;
+    }
+
+    // Subcase 2: best_idx == 2 (-4, 0) wins first level; kc flips from -4
+    // to +4 so move_h branch probes (-4, +4) for iters == 1.
+    fix.SetErr(0, 0, 1000);
+    fix.SetErr(0, -4, 800);
+    fix.SetErr(0, 4, 900);
+    fix.SetErr(-4, 0, 500);
+    fix.SetErr(4, 0, 900);
+    fix.SetErr(-4, -4, 600);
+    fix.SetErr(-4, 4, 470);
+    fix.SetErr(-8, 0, 450);
+    fix.SetErr(-8, 4, 420);
+
+    for (int iters : { 1, 2 }) {
+      MV best = { 0, 0 };
+      uint32_t dist = 0;
+      uint32_t sse = 0;
+      const uint32_t err =
+          fix.RunSubpelTree(&best, &ref, iters, accurate, &dist, &sse);
+      std::vector<SubpelProbe> expected = { { 0, 0 },  { 0, -4 }, { 0, 4 },
+                                            { -4, 0 }, { 4, 0 },  { -4, -4 } };
+      if (iters == 1) {
+        expected.push_back({ -4, 4 });
+        EXPECT_EQ(err, 470u);
+        EXPECT_EQ(best.row, -4);
+        EXPECT_EQ(best.col, 4);
+      } else {
+        expected.push_back({ -8, 0 });
+        expected.push_back({ -4, 4 });
+        expected.push_back({ -8, 4 });
+        EXPECT_EQ(err, 420u);
+        EXPECT_EQ(best.row, -8);
+        EXPECT_EQ(best.col, 4);
+      }
+      EXPECT_EQ(fix.state.probes, expected)
+          << "move_h accurate=" << accurate << " iters=" << iters;
+    }
+  }
+}
+
+TEST_F(MotionVectorSubPelTest, DiagonalFirstStepItersOneVsTwo) {
+  MockSubpelFixture &fix = f();
+  const MV ref = { 0, 0 };
+  fix.SetErr(0, 0, 1000);
+  fix.SetErr(0, -4, 900);
+  fix.SetErr(0, 4, 800);
+  fix.SetErr(-4, 0, 900);
+  fix.SetErr(4, 0, 700);
+  fix.SetErr(4, 4, 500);  // best_idx == 4
+  fix.SetErr(8, 4, 520);
+  fix.SetErr(4, 8, 450);
+  fix.SetErr(8, 8, 350);
+
+  for (int accurate :
+       { static_cast<int>(USE_2_TAPS), static_cast<int>(USE_4_TAPS) }) {
+    // iters_per_step == 1 with diagonal first step performs 0 second-level
+    // probes.
+    MV best1 = { 0, 0 };
+    uint32_t dist1 = 0;
+    uint32_t sse1 = 0;
+    EXPECT_EQ(fix.RunSubpelTree(&best1, &ref, /*iters_per_step=*/1, accurate,
+                                &dist1, &sse1),
+              500u);
+    EXPECT_EQ(best1.row, 4);
+    EXPECT_EQ(best1.col, 4);
+    const std::vector<SubpelProbe> expected1 = {
+      { 0, 0 }, { 0, -4 }, { 0, 4 }, { -4, 0 }, { 4, 0 }, { 4, 4 }
+    };
+    EXPECT_EQ(fix.state.probes, expected1) << "accurate=" << accurate;
+
+    // iters_per_step == 2 probes all 3 second-level candidates.
+    MV best2 = { 0, 0 };
+    uint32_t dist2 = 0;
+    uint32_t sse2 = 0;
+    EXPECT_EQ(fix.RunSubpelTree(&best2, &ref, /*iters_per_step=*/2, accurate,
+                                &dist2, &sse2),
+              350u);
+    EXPECT_EQ(best2.row, 8);
+    EXPECT_EQ(best2.col, 8);
+    const std::vector<SubpelProbe> expected2 = {
+      { 0, 0 }, { 0, -4 }, { 0, 4 }, { -4, 0 }, { 4, 0 },
+      { 4, 4 }, { 8, 4 },  { 4, 8 }, { 8, 8 }
+    };
+    EXPECT_EQ(fix.state.probes, expected2) << "accurate=" << accurate;
+  }
+}
+
+TEST_F(MotionVectorSubPelTest, SecondLevelEarlyExitWhenOrthoDoesNotImprove) {
+  MockSubpelFixture &fix = f();
+  const MV ref = { 0, 0 };
+
+  for (int accurate :
+       { static_cast<int>(USE_2_TAPS), static_cast<int>(USE_4_TAPS) }) {
+    // Orthogonal first step (0, +4) wins; neither (+4, +4) nor (0, +8) beats
+    // 500, so (+4, +8) with err=1 must NOT be probed.
+    fix.SetErr(0, 0, 1000);
+    fix.SetErr(0, -4, 900);
+    fix.SetErr(0, 4, 500);
+    fix.SetErr(-4, 0, 800);
+    fix.SetErr(4, 0, 900);
+    fix.SetErr(-4, 4, 600);
+    fix.SetErr(4, 4, 500);  // tie: does not improve (strict <)
+    fix.SetErr(0, 8, 550);
+    fix.SetErr(4, 8, 1);
+
+    MV best_ortho = { 0, 0 };
+    uint32_t dist = 0;
+    uint32_t sse = 0;
+    EXPECT_EQ(fix.RunSubpelTree(&best_ortho, &ref, /*iters_per_step=*/2,
+                                accurate, &dist, &sse),
+              500u);
+    EXPECT_EQ(best_ortho.row, 0);
+    EXPECT_EQ(best_ortho.col, 4);
+    const std::vector<SubpelProbe> expected_ortho = { { 0, 0 }, { 0, -4 },
+                                                      { 0, 4 }, { -4, 0 },
+                                                      { 4, 0 }, { -4, 4 },
+                                                      { 4, 4 }, { 0, 8 } };
+    EXPECT_EQ(fix.state.probes, expected_ortho) << "accurate=" << accurate;
+
+    // Diagonal first step (+4, +4) wins; neither (+8, +4) nor (+4, +8) beats
+    // 500, so (+8, +8) with err=1 must NOT be probed.
+    fix.SetErr(0, 4, 800);
+    fix.SetErr(4, 0, 700);
+    fix.SetErr(4, 4, 500);
+    fix.SetErr(8, 4, 510);
+    fix.SetErr(4, 8, 500);  // tie: does not improve (strict <)
+    fix.SetErr(8, 8, 1);
+
+    MV best_diag = { 0, 0 };
+    EXPECT_EQ(fix.RunSubpelTree(&best_diag, &ref, /*iters_per_step=*/2,
+                                accurate, &dist, &sse),
+              500u);
+    EXPECT_EQ(best_diag.row, 4);
+    EXPECT_EQ(best_diag.col, 4);
+    const std::vector<SubpelProbe> expected_diag = { { 0, 0 }, { 0, -4 },
+                                                     { 0, 4 }, { -4, 0 },
+                                                     { 4, 0 }, { 4, 4 },
+                                                     { 8, 4 }, { 4, 8 } };
+    EXPECT_EQ(fix.state.probes, expected_diag) << "accurate=" << accurate;
   }
 }
 

@@ -867,35 +867,50 @@ uint32_t vp9_find_best_sub_pixel_tree(
       unsigned int second;
       const int br0 = br;
       const int bc0 = bc;
+      const int move_h = (tr == br && tc != bc);
+      const int move_v = (tr != br && tc == bc);
       assert(tr == br || tc == bc);
-
-      if (tr == br && tc != bc) {
+      if (move_h) {
         kc = bc - tc;
-        if (iters_per_step == 1) {
-          if (use_accurate_subpel_search) {
-            CHECK_BETTER1(second, br0, bc0 + kc);
-          } else {
-            CHECK_BETTER(second, br0, bc0 + kc);
-          }
-        }
-      } else if (tr != br && tc == bc) {
+      } else if (move_v) {
         kr = br - tr;
-        if (iters_per_step == 1) {
-          if (use_accurate_subpel_search) {
-            CHECK_BETTER1(second, br0 + kr, bc0);
-          } else {
-            CHECK_BETTER(second, br0 + kr, bc0);
-          }
-        }
       }
 
-      if (iters_per_step > 1) {
-        if (use_accurate_subpel_search) {
-          CHECK_BETTER1(second, br0 + kr, bc0);
-          CHECK_BETTER1(second, br0, bc0 + kc);
-          if (br0 != br || bc0 != bc) {
-            CHECK_BETTER1(second, br0 + kr, bc0 + kc);
+      if (use_accurate_subpel_search) {
+        int cand_r[3], cand_c[3];
+        int num_cands = 0;
+        int c_idx;
+        if (iters_per_step == 1) {
+          if (move_h) {
+            cand_r[0] = br0;
+            cand_c[0] = bc0 + kc;
+            num_cands = 1;
+          } else if (move_v) {
+            cand_r[0] = br0 + kr;
+            cand_c[0] = bc0;
+            num_cands = 1;
           }
+        } else { /* iters_per_step > 1 */
+          cand_r[0] = br0 + kr;
+          cand_c[0] = bc0;
+          cand_r[1] = br0;
+          cand_c[1] = bc0 + kc;
+          cand_r[2] = br0 + kr;
+          cand_c[2] = bc0 + kc;
+          num_cands = 3;
+        }
+        for (c_idx = 0; c_idx < num_cands; ++c_idx) {
+          /* Skip diagonal probe if neither orthogonal step improved besterr. */
+          if (c_idx == 2 && br0 == br && bc0 == bc) break;
+          CHECK_BETTER1(second, cand_r[c_idx], cand_c[c_idx]);
+        }
+      } else {
+        /* Keep the USE_2_TAPS path unrolled; a loop here was slower. */
+        if (iters_per_step == 1) {
+          if (move_h)
+            CHECK_BETTER(second, br0, bc0 + kc);
+          else if (move_v)
+            CHECK_BETTER(second, br0 + kr, bc0);
         } else {
           CHECK_BETTER(second, br0 + kr, bc0);
           CHECK_BETTER(second, br0, bc0 + kc);
