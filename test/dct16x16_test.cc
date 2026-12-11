@@ -567,7 +567,7 @@ class Trans16x16TestBase {
     vpx_usec_timer timer_c;
     vpx_usec_timer_start(&timer_c);
     for (int i = 0; i < count_test_block; ++i) {
-      vpx_fdct16x16_c(input_block, output_ref_block, pitch_);
+      fwd_txfm_ref(input_block, output_ref_block, pitch_, tx_type_);
     }
     vpx_usec_timer_mark(&timer_c);
     c_sum_time += static_cast<int>(vpx_usec_timer_elapsed(&timer_c));
@@ -829,6 +829,8 @@ TEST_P(Trans16x16HT, QuantCheck) {
   RunQuantCheck(429, 729);
 }
 
+TEST_P(Trans16x16HT, DISABLED_Speed) { RunSpeedTest(); }
+
 class InvTrans16x16DCT : public Trans16x16TestBase,
                          public ::testing::TestWithParam<Idct16x16Param> {
  public:
@@ -952,11 +954,55 @@ INSTANTIATE_TEST_SUITE_P(SSE2, InvTrans16x16DCT,
                              &vpx_idct16x16_256_add_sse2, 6225, VPX_BITS_8)));
 #endif  // HAVE_SSE2 && !CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 
+#if HAVE_AVX2 && !CONFIG_EMULATE_HARDWARE
+TEST(AVX2, Fht16x16Strides) {
+  ACMRandom rnd(ACMRandom::DeterministicSeed());
+  DECLARE_ALIGNED(32, tran_low_t, out_ref[kNumCoeffs]);
+  DECLARE_ALIGNED(32, tran_low_t, out_avx2[kNumCoeffs]);
+  const int strides[] = { 16, 24, 32, 64 };
+  for (int stride : strides) {
+    DECLARE_ALIGNED(32, int16_t, in[16 * 64]);
+    for (int tx_type = 0; tx_type < 4; ++tx_type) {
+      for (int iter = 0; iter < 16; ++iter) {
+        for (int r = 0; r < 16; ++r) {
+          for (int c = 0; c < 16; ++c) {
+            in[r * stride + c] = static_cast<int16_t>(
+                static_cast<int>(rnd.Rand8()) - static_cast<int>(rnd.Rand8()));
+          }
+          for (int c = 16; c < stride; ++c) {
+            in[r * stride + c] = (c & 1) ? -32768 : 32767;
+          }
+        }
+        memset(out_avx2, 0x5a, sizeof(out_avx2));
+        vp9_fht16x16_c(in, out_ref, stride, tx_type);
+        ASM_REGISTER_STATE_CHECK(
+            vp9_fht16x16_avx2(in, out_avx2, stride, tx_type));
+        for (int j = 0; j < kNumCoeffs; ++j) {
+          EXPECT_EQ(out_ref[j], out_avx2[j])
+              << "stride=" << stride << " tx_type=" << tx_type << " j=" << j;
+        }
+      }
+    }
+  }
+}
+#endif  // HAVE_AVX2 && !CONFIG_EMULATE_HARDWARE
+
 #if HAVE_AVX2 && !CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 INSTANTIATE_TEST_SUITE_P(
     AVX2, Trans16x16DCT,
     ::testing::Values(make_tuple(&vpx_fdct16x16_avx2,
                                  &vpx_idct16x16_256_add_sse2, 0, VPX_BITS_8)));
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, Trans16x16HT,
+    ::testing::Values(make_tuple(&vp9_fht16x16_avx2, &vp9_iht16x16_256_add_sse2,
+                                 0, VPX_BITS_8),
+                      make_tuple(&vp9_fht16x16_avx2, &vp9_iht16x16_256_add_sse2,
+                                 1, VPX_BITS_8),
+                      make_tuple(&vp9_fht16x16_avx2, &vp9_iht16x16_256_add_sse2,
+                                 2, VPX_BITS_8),
+                      make_tuple(&vp9_fht16x16_avx2, &vp9_iht16x16_256_add_sse2,
+                                 3, VPX_BITS_8)));
 
 INSTANTIATE_TEST_SUITE_P(AVX2, InvTrans16x16DCT,
                          ::testing::Values(make_tuple(
@@ -1059,6 +1105,15 @@ INSTANTIATE_TEST_SUITE_P(
         make_tuple(&vpx_highbd_fdct16x16_avx2, &idct16x16_10, 0, VPX_BITS_10),
         make_tuple(&vpx_highbd_fdct16x16_avx2, &idct16x16_12, 0, VPX_BITS_12),
         make_tuple(&vpx_fdct16x16_avx2, &vpx_idct16x16_256_add_c, 0,
+                   VPX_BITS_8)));
+
+INSTANTIATE_TEST_SUITE_P(
+    AVX2, Trans16x16HT,
+    ::testing::Values(
+        make_tuple(&vp9_fht16x16_avx2, &vp9_iht16x16_256_add_c, 0, VPX_BITS_8),
+        make_tuple(&vp9_fht16x16_avx2, &vp9_iht16x16_256_add_c, 1, VPX_BITS_8),
+        make_tuple(&vp9_fht16x16_avx2, &vp9_iht16x16_256_add_c, 2, VPX_BITS_8),
+        make_tuple(&vp9_fht16x16_avx2, &vp9_iht16x16_256_add_c, 3,
                    VPX_BITS_8)));
 #endif  // HAVE_AVX2 && CONFIG_VP9_HIGHBITDEPTH && !CONFIG_EMULATE_HARDWARE
 
