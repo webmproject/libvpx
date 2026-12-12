@@ -1632,6 +1632,19 @@ static int fast_dia_search(const MACROBLOCK *x, MV *ref_mv, int search_param,
 
 #undef CHECK_BETTER
 
+static INLINE void update_best_mesh_mv(const MACROBLOCK *x, const MV *mv,
+                                       const MV *ref_mv, int sad_per_bit,
+                                       unsigned int sad, unsigned int *best_sad,
+                                       MV *best_mv) {
+  if (sad < *best_sad) {
+    sad += mvsad_err_cost(x, mv, ref_mv, sad_per_bit);
+    if (sad < *best_sad) {
+      *best_sad = sad;
+      *best_mv = *mv;
+    }
+  }
+}
+
 // Exhuastive motion search around a given centre position with a given
 // step size.
 static int exhaustive_mesh_search(const MACROBLOCK *x, MV *ref_mv, MV *best_mv,
@@ -1645,7 +1658,6 @@ static int exhaustive_mesh_search(const MACROBLOCK *x, MV *ref_mv, MV *best_mv,
   unsigned int best_sad = INT_MAX;
   int r, c, i;
   int start_col, end_col, start_row, end_row;
-  int col_step = (step > 1) ? step : 4;
 
   assert(step >= 1);
 
@@ -1660,60 +1672,34 @@ static int exhaustive_mesh_search(const MACROBLOCK *x, MV *ref_mv, MV *best_mv,
   start_col = VPXMAX(-range, x->mv_limits.col_min - fcenter_mv.col);
   end_row = VPXMIN(range, x->mv_limits.row_max - fcenter_mv.row);
   end_col = VPXMIN(range, x->mv_limits.col_max - fcenter_mv.col);
+  // Note: when step == 1, end_col itself is not searched. This matches the
+  // historical behavior and is kept for bit-exactness.
+  // TODO(andreaspastor): Also search end_col when step == 1 (not bit-exact).
+  const int tail_end_col = (step == 1) ? end_col - 1 : end_col;
 
   for (r = start_row; r <= end_row; r += step) {
-    for (c = start_col; c <= end_col; c += col_step) {
-      // Step > 1 means we are not checking every location in this pass.
-      if (step > 1) {
-        const MV mv = { fcenter_mv.row + r, fcenter_mv.col + c };
-        unsigned int sad =
-            fn_ptr->sdf(what->buf, what->stride, get_buf_from_mv(in_what, &mv),
-                        in_what->stride);
-        if (sad < best_sad) {
-          sad += mvsad_err_cost(x, &mv, ref_mv, sad_per_bit);
-          if (sad < best_sad) {
-            best_sad = sad;
-            *best_mv = mv;
-          }
-        }
-      } else {
-        // 4 sads in a single call if we are checking every location
-        if (c + 3 <= end_col) {
-          unsigned int sads[4];
-          const uint8_t *addrs[4];
-          for (i = 0; i < 4; ++i) {
-            const MV mv = { fcenter_mv.row + r, fcenter_mv.col + c + i };
-            addrs[i] = get_buf_from_mv(in_what, &mv);
-          }
-          fn_ptr->sdx4df(what->buf, what->stride, addrs, in_what->stride, sads);
-
-          for (i = 0; i < 4; ++i) {
-            if (sads[i] < best_sad) {
-              const MV mv = { fcenter_mv.row + r, fcenter_mv.col + c + i };
-              const unsigned int sad =
-                  sads[i] + mvsad_err_cost(x, &mv, ref_mv, sad_per_bit);
-              if (sad < best_sad) {
-                best_sad = sad;
-                *best_mv = mv;
-              }
-            }
-          }
-        } else {
-          for (i = 0; i < end_col - c; ++i) {
-            const MV mv = { fcenter_mv.row + r, fcenter_mv.col + c + i };
-            unsigned int sad =
-                fn_ptr->sdf(what->buf, what->stride,
-                            get_buf_from_mv(in_what, &mv), in_what->stride);
-            if (sad < best_sad) {
-              sad += mvsad_err_cost(x, &mv, ref_mv, sad_per_bit);
-              if (sad < best_sad) {
-                best_sad = sad;
-                *best_mv = mv;
-              }
-            }
-          }
-        }
+    const uint8_t *const row_ptr =
+        in_what->buf + (fcenter_mv.row + r) * in_what->stride + fcenter_mv.col;
+    for (c = start_col; c + 3 * step <= end_col; c += 4 * step) {
+      unsigned int sads[4];
+      const uint8_t *const addrs[4] = {
+        row_ptr + c,
+        row_ptr + c + step,
+        row_ptr + c + 2 * step,
+        row_ptr + c + 3 * step,
+      };
+      fn_ptr->sdx4df(what->buf, what->stride, addrs, in_what->stride, sads);
+      for (i = 0; i < 4; ++i) {
+        const MV mv = { fcenter_mv.row + r, fcenter_mv.col + c + i * step };
+        update_best_mesh_mv(x, &mv, ref_mv, sad_per_bit, sads[i], &best_sad,
+                            best_mv);
       }
+    }
+    for (; c <= tail_end_col; c += step) {
+      const MV mv = { fcenter_mv.row + r, fcenter_mv.col + c };
+      const unsigned int sad =
+          fn_ptr->sdf(what->buf, what->stride, row_ptr + c, in_what->stride);
+      update_best_mesh_mv(x, &mv, ref_mv, sad_per_bit, sad, &best_sad, best_mv);
     }
   }
 

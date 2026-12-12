@@ -8,6 +8,7 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -665,6 +666,388 @@ TEST_F(MotionVectorFullPelTest, RandomizedDifferentialMatchesReference) {
     ASSERT_EQ(r_got_sad, r_exp_sad) << "refining trial=" << trial;
     ASSERT_EQ(r_got.row, r_exp.row) << "refining trial=" << trial;
     ASSERT_EQ(r_got.col, r_exp.col) << "refining trial=" << trial;
+  }
+}
+
+int g_mesh_sdf_calls = 0;
+bool g_check_mesh_bounds = false;
+MvLimits g_mesh_limits = { 0, 0, 0, 0 };
+
+void VerifyMeshPtrInBounds(const uint8_t *ref) {
+  if (!g_check_mesh_bounds || g_mock_sad == nullptr) return;
+  const std::ptrdiff_t off = ref - g_mock_sad->pre_buf;
+  const int r =
+      static_cast<int>(off / MockSadState::kPreStride) - MockSadState::kCenter;
+  const int c =
+      static_cast<int>(off % MockSadState::kPreStride) - MockSadState::kCenter;
+  EXPECT_GE(r, g_mesh_limits.row_min);
+  EXPECT_LE(r, g_mesh_limits.row_max);
+  EXPECT_GE(c, g_mesh_limits.col_min);
+  EXPECT_LE(c, g_mesh_limits.col_max);
+}
+
+unsigned int MockMeshSdf(const uint8_t *src, int src_stride, const uint8_t *ref,
+                         int ref_stride) {
+  (void)src;
+  (void)src_stride;
+  (void)ref_stride;
+  ++g_mesh_sdf_calls;
+  VerifyMeshPtrInBounds(ref);
+  return LookupMockSad(ref);
+}
+
+void MockMeshSdx4df(const uint8_t *src, int src_stride,
+                    const uint8_t *const ref_array[4], int ref_stride,
+                    unsigned int sad_array[4]) {
+  for (int i = 0; i < 4; ++i) VerifyMeshPtrInBounds(ref_array[i]);
+  MockSdx4df(src, src_stride, ref_array, ref_stride, sad_array);
+}
+
+unsigned int MockMeshVf(const uint8_t *src_ptr, int src_stride,
+                        const uint8_t *ref_ptr, int ref_stride,
+                        unsigned int *sse) {
+  (void)src_ptr;
+  (void)src_stride;
+  (void)ref_stride;
+  *sse = 0;
+  return LookupMockSad(ref_ptr);
+}
+
+int StubDiamondSearchNoop(const MACROBLOCK *x, const search_site_config *cfg,
+                          MV *ref_mv, uint32_t start_mv_sad, MV *best_mv,
+                          int search_param, int sad_per_bit, int *num00,
+                          const vp9_sad_fn_ptr_t *sad_fn_ptr,
+                          const MV *center_mv) {
+  (void)x;
+  (void)cfg;
+  (void)search_param;
+  (void)sad_per_bit;
+  (void)sad_fn_ptr;
+  (void)center_mv;
+  *best_mv = *ref_mv;
+  *num00 = 1;
+  return static_cast<int>(start_mv_sad);
+}
+
+// Pre-CL exhaustive_mesh_search reference verifying bit-exact parity.
+int ReferenceExhaustiveMeshSearch(const MACROBLOCK *x, MV *ref_mv, MV *best_mv,
+                                  int range, int step, int sad_per_bit,
+                                  const vp9_variance_fn_ptr_t *fn_ptr,
+                                  const MV *center_mv) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const struct buf_2d *const what = &x->plane[0].src;
+  const struct buf_2d *const in_what = &xd->plane[0].pre[0];
+  MV fcenter_mv = { center_mv->row, center_mv->col };
+  unsigned int best_sad = INT_MAX;
+  clamp_mv(&fcenter_mv, x->mv_limits.col_min, x->mv_limits.col_max,
+           x->mv_limits.row_min, x->mv_limits.row_max);
+  *best_mv = fcenter_mv;
+  best_sad =
+      fn_ptr->sdf(what->buf, what->stride,
+                  get_buf_from_mv(in_what, &fcenter_mv), in_what->stride) +
+      mvsad_err_cost(x, &fcenter_mv, ref_mv, sad_per_bit);
+  const int start_row = VPXMAX(-range, x->mv_limits.row_min - fcenter_mv.row);
+  const int start_col = VPXMAX(-range, x->mv_limits.col_min - fcenter_mv.col);
+  const int end_row = VPXMIN(range, x->mv_limits.row_max - fcenter_mv.row);
+  const int end_col = VPXMIN(range, x->mv_limits.col_max - fcenter_mv.col);
+  const int col_step = (step > 1) ? step : 4;
+  for (int r = start_row; r <= end_row; r += step) {
+    for (int c = start_col; c <= end_col; c += col_step) {
+      if (step > 1) {
+        const MV mv = { static_cast<int16_t>(fcenter_mv.row + r),
+                        static_cast<int16_t>(fcenter_mv.col + c) };
+        unsigned int sad =
+            fn_ptr->sdf(what->buf, what->stride, get_buf_from_mv(in_what, &mv),
+                        in_what->stride);
+        if (sad < best_sad) {
+          sad += mvsad_err_cost(x, &mv, ref_mv, sad_per_bit);
+          if (sad < best_sad) {
+            best_sad = sad;
+            *best_mv = mv;
+          }
+        }
+      } else {
+        if (c + 3 <= end_col) {
+          unsigned int sads[4];
+          const uint8_t *addrs[4];
+          for (int i = 0; i < 4; ++i) {
+            const MV mv = { static_cast<int16_t>(fcenter_mv.row + r),
+                            static_cast<int16_t>(fcenter_mv.col + c + i) };
+            addrs[i] = get_buf_from_mv(in_what, &mv);
+          }
+          fn_ptr->sdx4df(what->buf, what->stride, addrs, in_what->stride, sads);
+          for (int i = 0; i < 4; ++i) {
+            if (sads[i] < best_sad) {
+              const MV mv = { static_cast<int16_t>(fcenter_mv.row + r),
+                              static_cast<int16_t>(fcenter_mv.col + c + i) };
+              const unsigned int sad =
+                  sads[i] + mvsad_err_cost(x, &mv, ref_mv, sad_per_bit);
+              if (sad < best_sad) {
+                best_sad = sad;
+                *best_mv = mv;
+              }
+            }
+          }
+        } else {
+          for (int i = 0; i < end_col - c; ++i) {
+            const MV mv = { static_cast<int16_t>(fcenter_mv.row + r),
+                            static_cast<int16_t>(fcenter_mv.col + c + i) };
+            unsigned int sad =
+                fn_ptr->sdf(what->buf, what->stride,
+                            get_buf_from_mv(in_what, &mv), in_what->stride);
+            if (sad < best_sad) {
+              sad += mvsad_err_cost(x, &mv, ref_mv, sad_per_bit);
+              if (sad < best_sad) {
+                best_sad = sad;
+                *best_mv = mv;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return static_cast<int>(best_sad);
+}
+
+class MeshSearchTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    fixture_.reset(new MockMbFixture());
+    cpi_.reset(new VP9_COMP());
+    fixture_->x.mvcost = nullptr;
+    fixture_->x.errorperbit = 0;
+
+    cpi_->diamond_search_sad = StubDiamondSearchNoop;
+    cpi_->sf.mv.use_downsampled_sad = 0;
+    vp9_init_dsmotion_compensation(&cpi_->ss_cfg, MockSadState::kPreStride);
+
+    vp9_variance_fn_ptr_t &vfp = cpi_->fn_ptr[BLOCK_16X16];
+    vfp.sdf = MockMeshSdf;
+    vfp.sdsf = MockSdf;
+    vfp.sdx4df = MockMeshSdx4df;
+    vfp.sdsx4df = MockSdx4df;
+    vfp.vf = MockMeshVf;
+
+    std::memset(&ref_vfp_, 0, sizeof(ref_vfp_));
+    ref_vfp_.sdf = MockSdf;
+    ref_vfp_.sdx4df = MockSdx4df;
+    ref_vfp_.vf = MockMeshVf;
+
+    g_mesh_sdf_calls = 0;
+    g_check_mesh_bounds = false;
+  }
+
+  void TearDown() override {
+    g_check_mesh_bounds = false;
+    cpi_.reset();
+    fixture_.reset();
+  }
+
+  MockMbFixture &f() { return *fixture_; }
+  const vp9_variance_fn_ptr_t &ref_vfp() const { return ref_vfp_; }
+
+  void SetMeshPattern(int range, int step) {
+    cpi_->sf.mesh_patterns[0] = { range, step };
+    cpi_->sf.mesh_patterns[1] = { 0, 1 };
+    cpi_->sf.mesh_patterns[2] = { 0, 1 };
+    cpi_->sf.mesh_patterns[3] = { 0, 1 };
+  }
+
+  void RunMesh(MV mvp_full, const MV &ref_mv, int sadpb, MV *out_mv) {
+    f().sad.sdx4df_calls = 0;
+    g_mesh_sdf_calls = 0;
+    g_mesh_limits = f().x.mv_limits;
+    g_check_mesh_bounds = true;
+    vp9_full_pixel_search(cpi_.get(), &f().x, BLOCK_16X16, &mvp_full,
+                          MAX_MVSEARCH_STEPS, MESH, sadpb, nullptr, &ref_mv,
+                          out_mv, INT_MAX, 0);
+    g_check_mesh_bounds = false;
+  }
+
+ private:
+  std::unique_ptr<MockMbFixture> fixture_;
+  std::unique_ptr<VP9_COMP> cpi_;
+  vp9_variance_fn_ptr_t ref_vfp_;
+};
+
+TEST_F(MeshSearchTest, StepGreaterThanOneColumnRemainders) {
+  MockMbFixture &fix = f();
+  const MV ref_mv = { 0, 0 };
+  SetMeshPattern(7, 2);
+
+  for (int rem = 0; rem < 4; ++rem) {
+    for (int c = -8; c <= 8; ++c) fix.SetGridSad(0, c, 400);
+    fix.SetGridSad(0, 0, 10000);
+    fix.SetMvLimits(-6, 2 * rem, 0, 0);
+    // Out-of-bounds candidate must never be selected or probed.
+    fix.SetGridSad(0, 2 * rem + 2, 1);
+
+    const MV expected_winner = { 0, static_cast<int16_t>(rem == 0 ? -2
+                                                                  : 2 * rem) };
+    fix.SetGridSad(expected_winner.row, expected_winner.col, 50);
+
+    MV got_mv = { 0, 0 };
+    RunMesh({ 0, 0 }, ref_mv, 64, &got_mv);
+    EXPECT_EQ(got_mv.row, expected_winner.row) << "rem=" << rem;
+    EXPECT_EQ(got_mv.col, expected_winner.col) << "rem=" << rem;
+    EXPECT_EQ(fix.sad.sdx4df_calls, 1) << "rem=" << rem;
+    // 1 initial fcenter_mv sdf in pass 0 + rem tail sdfs (range == MIN_RANGE so
+    // pass 1 does not run).
+    EXPECT_EQ(g_mesh_sdf_calls, 1 + rem) << "rem=" << rem;
+  }
+}
+
+TEST_F(MeshSearchTest, StepOneLegacyEndColParity) {
+  MockMbFixture &fix = f();
+  const MV ref_mv = { 0, 0 };
+  SetMeshPattern(7, 1);
+
+  for (int col_max = 1; col_max <= 4; ++col_max) {
+    for (int c = -4; c <= 6; ++c) fix.SetGridSad(0, c, 400);
+    fix.SetGridSad(0, 0, 10000);
+    fix.SetMvLimits(-2, col_max, 0, 0);
+
+    const int count = col_max - (-2) + 1;
+    const bool checks_end_col = (count % 4) == 0;
+    if (checks_end_col) {
+      fix.SetGridSad(0, col_max, 50);
+    } else {
+      fix.SetGridSad(0, col_max - 1, 80);
+      // Skipped by legacy tail_end_col = end_col - 1.
+      fix.SetGridSad(0, col_max, 10);
+    }
+
+    MV got_mv = { 0, 0 };
+    RunMesh({ 0, 0 }, ref_mv, 64, &got_mv);
+    EXPECT_EQ(got_mv.row, 0) << "col_max=" << col_max;
+    EXPECT_EQ(got_mv.col, checks_end_col ? col_max : col_max - 1)
+        << "col_max=" << col_max;
+    EXPECT_EQ(fix.sad.sdx4df_calls, 1) << "col_max=" << col_max;
+    EXPECT_EQ(g_mesh_sdf_calls, 1 + (checks_end_col ? 0 : count - 5))
+        << "col_max=" << col_max;
+  }
+}
+
+TEST_F(MeshSearchTest, StrictLessTieBreakAcrossLanesAndTail) {
+  MockMbFixture &fix = f();
+  const MV ref_mv = { 0, 0 };
+  SetMeshPattern(7, 2);
+  fix.SetMvLimits(-4, 4, 0, 0);
+
+  // Case 1: equal total cost between sdx4df lane 1 (-2) and lane 3 (2) and
+  // tail (4). Make component costs equal so MV cost is identical across all 3.
+  fix.x.nmvsadcost[1][-2] = fix.x.nmvsadcost[1][2];
+  fix.x.nmvsadcost[1][4] = fix.x.nmvsadcost[1][2];
+  for (int c = -4; c <= 4; ++c) fix.SetGridSad(0, c, 400);
+  fix.SetGridSad(0, 0, 10000);
+  fix.SetGridSad(0, -2, 100);
+  fix.SetGridSad(0, 2, 100);
+  fix.SetGridSad(0, 4, 100);
+
+  MV got_mv = { 0, 0 };
+  RunMesh({ 0, 0 }, ref_mv, 64, &got_mv);
+  EXPECT_EQ(got_mv.row, 0);
+  EXPECT_EQ(got_mv.col, -2);
+
+  // Case 2: tail strictly 1 less beats earlier lanes.
+  fix.SetGridSad(0, 4, 99);
+  RunMesh({ 0, 0 }, ref_mv, 64, &got_mv);
+  EXPECT_EQ(got_mv.row, 0);
+  EXPECT_EQ(got_mv.col, 4);
+
+  // Case 3: fcenter_mv tying with best candidate is not replaced.
+  fix.x.nmvjointsadcost[0] = 0;
+  const int lane_mv_cost =
+      ((fix.x.nmvjointsadcost[1] + fix.x.nmvsadcost[1][-2]) * 64 +
+       (1 << (VP9_PROB_COST_SHIFT - 1))) >>
+      VP9_PROB_COST_SHIFT;
+  fix.SetGridSad(0, 0, static_cast<unsigned int>(100 + lane_mv_cost));
+  fix.SetGridSad(0, -2, 100);
+  fix.SetGridSad(0, 2, 100);
+  fix.SetGridSad(0, 4, 400);
+  RunMesh({ 0, 0 }, ref_mv, 64, &got_mv);
+  EXPECT_EQ(got_mv.row, 0);
+  EXPECT_EQ(got_mv.col, 0);
+}
+
+TEST_F(MeshSearchTest, TightMvLimitsClippingAndCenterClamping) {
+  MockMbFixture &fix = f();
+  const MV ref_mv = { 0, 0 };
+  SetMeshPattern(7, 2);
+  fix.SetMvLimits(-3, 2, -4, 5);
+  for (int r = -10; r <= 10; ++r) {
+    for (int c = -10; c <= 10; ++c) fix.SetGridSad(r, c, 400);
+  }
+  // mvp_full (12, -10) clamps to (5, -3). With range=7, step=2,
+  // end_row = VPXMIN(7, 5 - 5) = 0 and end_col = VPXMIN(7, 2 - (-3)) = 5 < 7,
+  // so rows {-2, 0, 2, 4} and cols {-3, -1, 1} are visited. Put winner at
+  // (0, 1) and OOB traps (inside range, outside mv_limits) at (0, 3) and
+  // (6, 1).
+  fix.SetGridSad(5, -3, 10000);
+  fix.SetGridSad(0, 1, 50);
+  fix.SetGridSad(0, 3, 1);
+  fix.SetGridSad(6, 1, 1);
+
+  MV got_mv = { 0, 0 };
+  RunMesh({ 12, -10 }, ref_mv, 64, &got_mv);
+  EXPECT_EQ(got_mv.row, 0);
+  EXPECT_EQ(got_mv.col, 1);
+}
+
+TEST_F(MeshSearchTest, RandomizedDifferentialMatchesReference) {
+  MockMbFixture &fix = f();
+  uint64_t rng = 0x9e3779b9u;
+  auto next_u32 = [&rng]() -> uint32_t {
+    rng = (rng * 1664525ULL + 1013904223ULL) & 0xffffffffULL;
+    return static_cast<uint32_t>(rng);
+  };
+  auto next_range = [&next_u32](int lo, int hi) -> int {
+    return lo +
+           static_cast<int>(next_u32() % static_cast<uint32_t>(hi - lo + 1));
+  };
+
+  for (int trial = 0; trial < 100; ++trial) {
+    for (int k = 0; k < 4; ++k) fix.x.nmvjointsadcost[k] = next_range(0, 700);
+    for (int i = -160; i <= 160; ++i) {
+      fix.x.nmvsadcost[0][i] = next_range(0, 600);
+      fix.x.nmvsadcost[1][i] = next_range(0, 600);
+    }
+    for (int r = -20; r <= 20; ++r) {
+      for (int c = -20; c <= 20; ++c) {
+        fix.SetGridSad(r, c, static_cast<unsigned int>(next_range(1, 400)));
+      }
+    }
+
+    const int step = next_range(1, 4);
+    const int min_k = (7 + step - 1) / step;
+    const int range = step * next_range(min_k, min_k + 2);
+    SetMeshPattern(range, step);
+
+    MV mvp_full = { static_cast<int16_t>(next_range(-4, 4)),
+                    static_cast<int16_t>(next_range(-4, 4)) };
+    const MV ref_mv = { static_cast<int16_t>(next_range(-6, 6) * 8),
+                        static_cast<int16_t>(next_range(-6, 6) * 8) };
+    const int sadpb = next_range(0, 256);
+    const int rmin = next_range(-10, mvp_full.row);
+    const int rmax = next_range(mvp_full.row, 10);
+    const int cmin = next_range(-10, mvp_full.col);
+    const int cmax = next_range(mvp_full.col, 10);
+    fix.SetMvLimits(cmin, cmax, rmin, rmax);
+    // Keep mvp_full high so vp9_full_pixel_search always adopts any move.
+    fix.SetGridSad(mvp_full.row, mvp_full.col, 10000);
+
+    MV got_mv = { 0, 0 };
+    RunMesh(mvp_full, ref_mv, sadpb, &got_mv);
+
+    MV exp_mv = { 0, 0 };
+    MV f_ref_mv = { static_cast<int16_t>(ref_mv.row >> 3),
+                    static_cast<int16_t>(ref_mv.col >> 3) };
+    ReferenceExhaustiveMeshSearch(&fix.x, &f_ref_mv, &exp_mv, range, step,
+                                  sadpb, &ref_vfp(), &mvp_full);
+
+    ASSERT_EQ(got_mv.row, exp_mv.row) << "mesh trial=" << trial;
+    ASSERT_EQ(got_mv.col, exp_mv.col) << "mesh trial=" << trial;
   }
 }
 
