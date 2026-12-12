@@ -5227,13 +5227,46 @@ static void set_mb_ssim_rdmult_scaling(VP9_COMP *cpi) {
   (void)xd;
 }
 
-// Process the wiener variance in 16x16 block basis.
-static int qsort_comp(const void *elem1, const void *elem2) {
-  int a = *((const tran_low_t *)elem1);
-  int b = *((const tran_low_t *)elem2);
-  if (a > b) return 1;
-  if (a < b) return -1;
-  return 0;
+// Returns the k-th smallest element (0-indexed) of arr[0..n-1] without
+// modifying arr. Assumes 0 <= k < n <= kMaxSelectLen (256).
+static INLINE tran_low_t select_kth_tran_low(const tran_low_t *arr, int n,
+                                             int k) {
+  enum { kMaxSelectLen = 256 };
+  tran_low_t buf[2][kMaxSelectLen];
+  const tran_low_t *src = arr;
+  int ping = 0;
+  assert(0 <= k && k < n && n <= kMaxSelectLen);
+  while (n > 1) {
+    tran_low_t a = src[0], b = src[n >> 1], c = src[n - 1], tmp, pivot;
+    tran_low_t *dst = buf[ping];
+    int l = 0, r = n - 1, i;
+    if (a > b) {
+      tmp = a;
+      a = b;
+      b = tmp;
+    }
+    if (b > c) b = (a > c) ? a : c;
+    pivot = b;
+    for (i = 0; i < n; ++i) {
+      const tran_low_t v = src[i];
+      dst[l] = v;
+      l += (v < pivot);
+      dst[r] = v;
+      r -= (v > pivot);
+    }
+    if (k < l) {
+      src = dst;
+      n = l;
+    } else if (k > r) {
+      src = dst + r + 1;
+      n -= r + 1;
+      k -= r + 1;
+    } else {
+      return pivot;
+    }
+    ping ^= 1;
+  }
+  return src[0];
 }
 
 static void init_mb_wiener_var_buffer(VP9_COMP *cpi) {
@@ -5340,13 +5373,16 @@ static void set_mb_wiener_variance(VP9_COMP *cpi) {
       vp9_wht_fwd_txfm(src_diff, block_size, coeff, tx_size);
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 
+      // Start at 0 on aligned coeff for SIMD vectorization, then zero DC.
+      for (idx = 0; idx < coeff_count; ++idx) coeff[idx] = abs(coeff[idx]);
       coeff[0] = 0;
-      for (idx = 1; idx < coeff_count; ++idx) coeff[idx] = abs(coeff[idx]);
 
-      qsort(coeff, coeff_count, sizeof(*coeff), qsort_comp);
-
-      // Noise level estimation
-      median_val = coeff[coeff_count / 2];
+      // Noise level estimation: coeff[0] == 0 is already the minimum
+      // non-negative magnitude, so index coeff_count / 2 of coeff[0..255]
+      // equals element (coeff_count / 2 - 1) of coeff[1..255]. Keep
+      // pre-existing (int16_t) narrowing for bit-exactness across 8/10/12-bit.
+      median_val = (int16_t)select_kth_tran_low(coeff + 1, coeff_count - 1,
+                                                coeff_count / 2 - 1);
 
       // Wiener filter
       for (idx = 1; idx < coeff_count; ++idx) {
