@@ -115,6 +115,10 @@ static INLINE __m256i mm256_loadu2_epi64(const void *lo, const void *hi) {
                         _mm_loadl_epi64((const __m128i *)hi));
 }
 
+static INLINE __m256i mm256_loadu2_epi32(const void *lo, const void *hi) {
+  return mm256_pair_128(load_unaligned_u32(lo), load_unaligned_u32(hi));
+}
+
 static INLINE void mm256_store2_si128(__m128i *const dst_ptr_1,
                                       __m128i *const dst_ptr_2,
                                       const __m256i *const src) {

@@ -2019,16 +2019,14 @@ TEST(AVX2_ConvolveTest, UnalignedDstAndSmallHorizHeights) {
     int fx;
     int fy;
     int even_h_only;
-    int min_h;
   } kOps[] = {
-    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 1, 0, 0, 1 },
-    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 8, 0, 0, 1 },
-    // vpx_filter_block1d{4,8}_h8_avg_ssse3 require height > 1.
-    { vpx_convolve8_avg_horiz_c, vpx_convolve8_avg_horiz_avx2, 7, 0, 0, 2 },
-    { vpx_convolve8_vert_c, vpx_convolve8_vert_avx2, 0, 3, 1, 2 },
-    { vpx_convolve8_avg_vert_c, vpx_convolve8_avg_vert_avx2, 0, 3, 1, 2 },
-    { vpx_convolve8_c, vpx_convolve8_avx2, 5, 3, 1, 2 },
-    { vpx_convolve8_avg_c, vpx_convolve8_avg_avx2, 5, 3, 1, 2 },
+    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 1, 0, 0 },
+    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 8, 0, 0 },
+    { vpx_convolve8_avg_horiz_c, vpx_convolve8_avg_horiz_avx2, 7, 0, 0 },
+    { vpx_convolve8_vert_c, vpx_convolve8_vert_avx2, 0, 3, 1 },
+    { vpx_convolve8_avg_vert_c, vpx_convolve8_avg_vert_avx2, 0, 3, 1 },
+    { vpx_convolve8_c, vpx_convolve8_avx2, 5, 3, 1 },
+    { vpx_convolve8_avg_c, vpx_convolve8_avg_avx2, 5, 3, 1 },
   };
 
   for (int w : { 4, 8, 16, 32, 64 }) {
@@ -2037,7 +2035,7 @@ TEST(AVX2_ConvolveTest, UnalignedDstAndSmallHorizHeights) {
         const InterpKernel *filters =
             vp9_filter_kernels[static_cast<INTERP_FILTER>(bank)];
         for (size_t op = 0; op < sizeof(kOps) / sizeof(kOps[0]); ++op) {
-          if (h < kOps[op].min_h || (kOps[op].even_h_only && (h & 1))) continue;
+          if (kOps[op].even_h_only && (h & 1)) continue;
           memcpy(ref_buf.data(), dst_init_buf.data(), kDstSize);
           memcpy(avx2_buf.data(), dst_init_buf.data(), kDstSize);
           kOps[op].ref(src, src_stride, ref_buf.data() + 4 * dst_stride + 1,
