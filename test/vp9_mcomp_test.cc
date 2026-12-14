@@ -765,6 +765,12 @@ TEST_P(Vp9DiamondSearchSadTest, InclusiveMvLimitsBoundary) {
       EXPECT_EQ(fix.sad.sdx4df_calls, 0);
       EXPECT_EQ(fix.sad.sdf_calls, use_8_site ? 8 : 4);
     }
+#if HAVE_AVX2
+    if (GetParam() == &vp9_diamond_search_sad_avx2) {
+      EXPECT_EQ(fix.sad.sdx4df_calls, use_8_site ? 2 : 1);
+      EXPECT_EQ(fix.sad.sdf_calls, 0);
+    }
+#endif  // HAVE_AVX2
 
     MV c_ref = ref;
     MV c_best = { 0, 0 };
@@ -823,6 +829,11 @@ TEST_P(Vp9DiamondSearchSadTest, RandomizedDifferentialMatchesReference) {
 
 INSTANTIATE_TEST_SUITE_P(C, Vp9DiamondSearchSadTest,
                          ::testing::Values(&vp9_diamond_search_sad_c));
+
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(AVX2, Vp9DiamondSearchSadTest,
+                         ::testing::Values(&vp9_diamond_search_sad_avx2));
+#endif  // HAVE_AVX2
 
 int g_mesh_sdf_calls = 0;
 bool g_check_mesh_bounds = false;
