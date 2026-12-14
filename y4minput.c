@@ -99,7 +99,7 @@ static int y4m_parse_tags(y4m_input *_y4m, char *_tags) {
         _y4m->chroma_type[q - p - 1] = '\0';
         break;
       }
-        /*Ignore unknown tags.*/
+      default: break; /*Ignore unknown tags.*/
     }
   }
   return 0;
