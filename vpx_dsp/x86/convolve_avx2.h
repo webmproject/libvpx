@@ -14,6 +14,7 @@
 #include <immintrin.h>  // AVX2
 
 #include "./vpx_config.h"
+#include "vpx_dsp/x86/mem_sse2.h"
 
 #if defined(__clang__)
 #if (__clang_major__ > 0 && __clang_major__ < 3) ||            \
@@ -100,16 +101,18 @@ static INLINE __m128i convolve8_8_avx2(const __m256i *const s,
   return sum1;
 }
 
+static INLINE __m256i mm256_pair_128(const __m128i lo, const __m128i hi) {
+  return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
 static INLINE __m256i mm256_loadu2_si128(const void *lo, const void *hi) {
-  const __m256i tmp =
-      _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)lo));
-  return _mm256_inserti128_si256(tmp, _mm_loadu_si128((const __m128i *)hi), 1);
+  return mm256_pair_128(_mm_loadu_si128((const __m128i *)lo),
+                        _mm_loadu_si128((const __m128i *)hi));
 }
 
 static INLINE __m256i mm256_loadu2_epi64(const void *lo, const void *hi) {
-  const __m256i tmp =
-      _mm256_castsi128_si256(_mm_loadl_epi64((const __m128i *)lo));
-  return _mm256_inserti128_si256(tmp, _mm_loadl_epi64((const __m128i *)hi), 1);
+  return mm256_pair_128(_mm_loadl_epi64((const __m128i *)lo),
+                        _mm_loadl_epi64((const __m128i *)hi));
 }
 
 static INLINE void mm256_store2_si128(__m128i *const dst_ptr_1,
@@ -119,18 +122,25 @@ static INLINE void mm256_store2_si128(__m128i *const dst_ptr_1,
   _mm_store_si128(dst_ptr_2, _mm256_extractf128_si256(*src, 1));
 }
 
-static INLINE void mm256_storeu2_epi64(__m128i *const dst_ptr_1,
-                                       __m128i *const dst_ptr_2,
-                                       const __m256i *const src) {
-  _mm_storel_epi64(dst_ptr_1, _mm256_castsi256_si128(*src));
-  _mm_storel_epi64(dst_ptr_2, _mm256_extractf128_si256(*src, 1));
+static INLINE void mm256_storeu2_si128(void *const dst_ptr_1,
+                                       void *const dst_ptr_2,
+                                       const __m256i src) {
+  _mm_storeu_si128((__m128i *)dst_ptr_1, _mm256_castsi256_si128(src));
+  _mm_storeu_si128((__m128i *)dst_ptr_2, _mm256_extractf128_si256(src, 1));
 }
 
-static INLINE void mm256_storeu2_epi32(__m128i *const dst_ptr_1,
-                                       __m128i *const dst_ptr_2,
+static INLINE void mm256_storeu2_epi64(void *const dst_ptr_1,
+                                       void *const dst_ptr_2,
                                        const __m256i *const src) {
-  *((int *)(dst_ptr_1)) = _mm_cvtsi128_si32(_mm256_castsi256_si128(*src));
-  *((int *)(dst_ptr_2)) = _mm_cvtsi128_si32(_mm256_extractf128_si256(*src, 1));
+  _mm_storel_epi64((__m128i *)dst_ptr_1, _mm256_castsi256_si128(*src));
+  _mm_storel_epi64((__m128i *)dst_ptr_2, _mm256_extractf128_si256(*src, 1));
+}
+
+static INLINE void mm256_storeu2_epi32(void *const dst_ptr_1,
+                                       void *const dst_ptr_2,
+                                       const __m256i *const src) {
+  store_unaligned_u32(dst_ptr_1, _mm256_castsi256_si128(*src));
+  store_unaligned_u32(dst_ptr_2, _mm256_extractf128_si256(*src, 1));
 }
 
 static INLINE __m256i mm256_round_epi32(const __m256i *const src,

@@ -10,6 +10,7 @@
 
 #include <string.h>
 #include <tuple>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -1998,6 +1999,60 @@ const ConvolveParam kArrayConvolve8_avx2[] = { ALL_SIZES(convolve8_avx2) };
 INSTANTIATE_TEST_SUITE_P(AVX2, ConvolveTest,
                          ::testing::ValuesIn(kArrayConvolve8_avx2));
 #endif  // CONFIG_VP9_HIGHBITDEPTH
+
+TEST(AVX2_ConvolveTest, UnalignedDstAndSmallHorizHeights) {
+  ::libvpx_test::ACMRandom prng(::libvpx_test::ACMRandom::DeterministicSeed());
+  constexpr int src_stride = 131, dst_stride = 67;
+  constexpr size_t kSrcSize = 32 * src_stride, kDstSize = 16 * dst_stride;
+  std::vector<uint8_t> src_buf(kSrcSize), dst_init_buf(kDstSize),
+      ref_buf(kDstSize), avx2_buf(kDstSize);
+  for (size_t i = 0; i < kSrcSize; ++i) {
+    src_buf[i] = (i & 1) ? 255 : prng.Rand8Extremes();
+  }
+  for (size_t i = 0; i < kDstSize; ++i) {
+    dst_init_buf[i] = prng.Rand8Extremes();
+  }
+  const uint8_t *const src = src_buf.data() + 8 * src_stride + 9;
+  const struct {
+    ConvolveFunc ref;
+    ConvolveFunc avx2;
+    int fx;
+    int fy;
+    int even_h_only;
+    int min_h;
+  } kOps[] = {
+    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 1, 0, 0, 1 },
+    { vpx_convolve8_horiz_c, vpx_convolve8_horiz_avx2, 8, 0, 0, 1 },
+    // vpx_filter_block1d{4,8}_h8_avg_ssse3 require height > 1.
+    { vpx_convolve8_avg_horiz_c, vpx_convolve8_avg_horiz_avx2, 7, 0, 0, 2 },
+    { vpx_convolve8_vert_c, vpx_convolve8_vert_avx2, 0, 3, 1, 2 },
+    { vpx_convolve8_avg_vert_c, vpx_convolve8_avg_vert_avx2, 0, 3, 1, 2 },
+    { vpx_convolve8_c, vpx_convolve8_avx2, 5, 3, 1, 2 },
+    { vpx_convolve8_avg_c, vpx_convolve8_avg_avx2, 5, 3, 1, 2 },
+  };
+
+  for (int w : { 4, 8, 16, 32, 64 }) {
+    for (int h : { 1, 2, 3, 4, 5, 6, 8 }) {
+      for (int bank = 0; bank < kNumFilterBanks; ++bank) {
+        const InterpKernel *filters =
+            vp9_filter_kernels[static_cast<INTERP_FILTER>(bank)];
+        for (size_t op = 0; op < sizeof(kOps) / sizeof(kOps[0]); ++op) {
+          if (h < kOps[op].min_h || (kOps[op].even_h_only && (h & 1))) continue;
+          memcpy(ref_buf.data(), dst_init_buf.data(), kDstSize);
+          memcpy(avx2_buf.data(), dst_init_buf.data(), kDstSize);
+          kOps[op].ref(src, src_stride, ref_buf.data() + 4 * dst_stride + 1,
+                       dst_stride, filters, kOps[op].fx, 16, kOps[op].fy, 16, w,
+                       h);
+          ASM_REGISTER_STATE_CHECK(kOps[op].avx2(
+              src, src_stride, avx2_buf.data() + 4 * dst_stride + 1, dst_stride,
+              filters, kOps[op].fx, 16, kOps[op].fy, 16, w, h));
+          EXPECT_EQ(0, memcmp(ref_buf.data(), avx2_buf.data(), kDstSize))
+              << "op=" << op << " bank=" << bank << " w=" << w << " h=" << h;
+        }
+      }
+    }
+  }
+}
 
 #if !CONFIG_REALTIME_ONLY && CONFIG_VP9_ENCODER
 #if CONFIG_VP9_HIGHBITDEPTH

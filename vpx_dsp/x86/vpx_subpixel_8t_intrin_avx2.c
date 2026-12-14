@@ -8,6 +8,7 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <assert.h>
 #include <immintrin.h>
 #include <stdio.h>
 
@@ -110,12 +111,11 @@ static INLINE void vpx_filter_block1d16_h8_x_avx2(
     src_ptr += src_stride;
 
     if (avg) {
-      const __m256i outReg = mm256_loadu2_si128(
-          (__m128i *)output_ptr, (__m128i *)(output_ptr + output_pitch));
+      const __m256i outReg =
+          mm256_loadu2_si128(output_ptr, output_ptr + output_pitch);
       outReg32b1 = _mm256_avg_epu8(outReg32b1, outReg);
     }
-    mm256_store2_si128((__m128i *)output_ptr,
-                       (__m128i *)(output_ptr + output_pitch), &outReg32b1);
+    mm256_storeu2_si128(output_ptr, output_ptr + output_pitch, outReg32b1);
     output_ptr += dst_stride;
   }
 
@@ -144,11 +144,11 @@ static INLINE void vpx_filter_block1d16_h8_x_avx2(
 
     // average if necessary
     if (avg) {
-      outReg1 = _mm_avg_epu8(outReg1, _mm_load_si128((__m128i *)output_ptr));
+      outReg1 = _mm_avg_epu8(outReg1, _mm_loadu_si128((__m128i *)output_ptr));
     }
 
     // save 16 bytes
-    _mm_store_si128((__m128i *)output_ptr, outReg1);
+    _mm_storeu_si128((__m128i *)output_ptr, outReg1);
   }
 }
 
@@ -302,13 +302,12 @@ static INLINE void vpx_filter_block1d16_v8_x_avx2(
 
     // average if necessary
     if (avg) {
-      const __m256i outReg = mm256_loadu2_si128(
-          (__m128i *)output_ptr, (__m128i *)(output_ptr + out_pitch));
+      const __m256i outReg =
+          mm256_loadu2_si128(output_ptr, output_ptr + out_pitch);
       s1[0] = _mm256_avg_epu8(s1[0], outReg);
     }
 
-    mm256_store2_si128((__m128i *)output_ptr,
-                       (__m128i *)(output_ptr + out_pitch), s1);
+    mm256_storeu2_si128(output_ptr, output_ptr + out_pitch, s1[0]);
 
     output_ptr += dst_stride;
 
@@ -414,8 +413,7 @@ static void vpx_filter_block1d16_h4_avx2(const uint8_t *src_ptr,
 
     // Finally combine to get the final dst
     dst_first = _mm256_packus_epi16(dst_first, dst_second);
-    mm256_store2_si128((__m128i *)dst_ptr, (__m128i *)(dst_ptr + dst_stride),
-                       &dst_first);
+    mm256_storeu2_si128(dst_ptr, dst_ptr + dst_stride, dst_first);
 
     src_ptr += unrolled_src_stride;
     dst_ptr += unrolled_dst_stride;
@@ -439,7 +437,7 @@ static void vpx_filter_block1d16_h4_avx2(const uint8_t *src_ptr,
     dst_first = _mm256_packus_epi16(dst_first, dst_first);
     dst_first = _mm256_permute4x64_epi64(dst_first, 0x8);
 
-    _mm_store_si128((__m128i *)dst_ptr, _mm256_castsi256_si128(dst_first));
+    _mm_storeu_si128((__m128i *)dst_ptr, _mm256_castsi256_si128(dst_first));
   }
 }
 
@@ -532,8 +530,7 @@ static void vpx_filter_block1d16_v4_avx2(const uint8_t *src_ptr,
     res_reg = _mm256_packus_epi16(res_reg_lo, res_reg_hi);
 
     // Save the result
-    mm256_store2_si128((__m128i *)dst_ptr, (__m128i *)(dst_ptr + dst_stride),
-                       &res_reg);
+    mm256_storeu2_si128(dst_ptr, dst_ptr + dst_stride, res_reg);
 
     // Update the source by two rows
     src_ptr += src_stride_unrolled;
@@ -805,7 +802,7 @@ static void vpx_filter_block1d4_h4_avx2(const uint8_t *src_ptr,
 
     // Pack to 8-bits
     dst = _mm_packus_epi16(dst, _mm_setzero_si128());
-    *((int *)(dst_ptr)) = _mm_cvtsi128_si32(dst);
+    store_unaligned_u32(dst_ptr, dst);
   }
 }
 
@@ -906,7 +903,7 @@ static void vpx_filter_block1d4_h8_avx2(
   __m256i addFilterReg64_256bit;
   unsigned int y = output_height;
 
-  assert(output_height > 1);
+  assert(output_height > 0);
 
   addFilterReg64_256bit = _mm256_set1_epi16(32);
 
@@ -946,7 +943,7 @@ static void vpx_filter_block1d4_h8_avx2(
     // multiple the size of the source and destination stride by two
     src_stride = src_pitch << 1;
 
-    do {
+    while (y > 1) {
       __m256i srcRegFilt32b1_1, srcRegFilt32b2, srcReg32b1;
       // load the 2 strides of source
       // r115 r114 ...... r15 r14 r13 r12 r11 r10 | r015 r014 r013 ...... r07
@@ -988,18 +985,12 @@ static void vpx_filter_block1d4_h8_avx2(
           _mm256_packus_epi16(srcRegFilt32b1_1, _mm256_setzero_si256());
 
       src_ptr += src_stride;
-      // save first row 4 values
-      *((int *)&output_ptr[0]) =
-          _mm_cvtsi128_si32(_mm256_castsi256_si128(srcRegFilt32b1_1));
-      output_ptr += output_pitch;
-
-      // save second row 4 values
-      *((int *)&output_ptr[0]) =
-          _mm_cvtsi128_si32(_mm256_extractf128_si256(srcRegFilt32b1_1, 1));
-      output_ptr += output_pitch;
+      mm256_storeu2_epi32(output_ptr, output_ptr + output_pitch,
+                          &srcRegFilt32b1_1);
+      output_ptr += 2 * output_pitch;
 
       y = y - 2;
-    } while (y > 1);
+    }
 
     // For remaining height
     if (y > 0) {
@@ -1036,7 +1027,7 @@ static void vpx_filter_block1d4_h8_avx2(
       srcRegFilt1_1 = _mm_packus_epi16(srcRegFilt1_1, _mm_setzero_si128());
 
       // save 4 bytes
-      *((int *)(output_ptr)) = _mm_cvtsi128_si32(srcRegFilt1_1);
+      store_unaligned_u32(output_ptr, srcRegFilt1_1);
     }
   }
 }
@@ -1180,12 +1171,12 @@ static void vpx_filter_block1d4_v8_avx2(
     ss1[0] = _mm_packus_epi16(ss1[0], ss1[0]);
 
     // Save first row 4 values
-    *((int *)&output_ptr[0]) = _mm_cvtsi128_si32(ss1[0]);
+    store_unaligned_u32(output_ptr, ss1[0]);
     output_ptr += out_pitch;
 
     ss1[0] = _mm_srli_si128(ss1[0], 4);
     // Save second row 4 values
-    *((int *)&output_ptr[0]) = _mm_cvtsi128_si32(ss1[0]);
+    store_unaligned_u32(output_ptr, ss1[0]);
   }
 }
 
