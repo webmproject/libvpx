@@ -51,6 +51,18 @@ static INLINE void shuffle_filter_avx2(const int16_t *const filter,
   f[3] = _mm256_shuffle_epi8(f_values, _mm256_set1_epi16(0x0e0cu));
 }
 
+static INLINE void shuffle_filter4_avx2(const int16_t *const kernel,
+                                        __m256i *const k23,
+                                        __m256i *const k45) {
+  __m128i kernel_reg = _mm_loadu_si128((const __m128i *)kernel);
+  __m256i kernel_256;
+  kernel_reg = _mm_srai_epi16(kernel_reg, 1);
+  kernel_reg = _mm_packs_epi16(kernel_reg, kernel_reg);
+  kernel_256 = MM256_BROADCASTSI128_SI256(kernel_reg);
+  *k23 = _mm256_shuffle_epi8(kernel_256, _mm256_set1_epi16(0x0302u));
+  *k45 = _mm256_shuffle_epi8(kernel_256, _mm256_set1_epi16(0x0504u));
+}
+
 static INLINE __m256i convolve8_16_avx2(const __m256i *const s,
                                         const __m256i *const f) {
   // multiply 2 adjacent elements with the filter and add the result

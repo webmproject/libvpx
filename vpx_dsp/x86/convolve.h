@@ -24,73 +24,74 @@ typedef void filter8_1dfunction(const uint8_t *src_ptr, ptrdiff_t src_pitch,
                                 uint8_t *output_ptr, ptrdiff_t out_pitch,
                                 uint32_t output_height, const int16_t *filter);
 
+#define FUN_CONV_1D_TAIL(dir, taps, src_start, avg, opt)                       \
+  do {                                                                         \
+    while (w >= 16) {                                                          \
+      vpx_filter_block1d16_##dir##taps##_##avg##opt(                           \
+          src_start, src_stride, dst, dst_stride, h, filter_row);              \
+      src += 16;                                                               \
+      dst += 16;                                                               \
+      w -= 16;                                                                 \
+    }                                                                          \
+    if (w == 8) {                                                              \
+      vpx_filter_block1d8_##dir##taps##_##avg##opt(src_start, src_stride, dst, \
+                                                   dst_stride, h, filter_row); \
+    } else if (w == 4) {                                                       \
+      vpx_filter_block1d4_##dir##taps##_##avg##opt(src_start, src_stride, dst, \
+                                                   dst_stride, h, filter_row); \
+    }                                                                          \
+  } while (0)
+
+#define FUN_CONV_1D_W32_LOOP(dir, taps, src_start, avg, opt)      \
+  do {                                                            \
+    while (w >= 32) {                                             \
+      vpx_filter_block1d32_##dir##taps##_##avg##opt(              \
+          src_start, src_stride, dst, dst_stride, h, filter_row); \
+      src += 32;                                                  \
+      dst += 32;                                                  \
+      w -= 32;                                                    \
+    }                                                             \
+    FUN_CONV_1D_TAIL(dir, taps, src_start, avg, opt);             \
+  } while (0)
+
 // TODO(chiyotsai@google.com): Remove the is_avg argument to the MACROS once we
 // have 4-tap vert avg filter.
-#define FUN_CONV_1D(name, offset, step_q4, dir, src_start, avg, opt, is_avg) \
-  void vpx_convolve8_##name##_##opt(                                         \
-      const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,                \
-      ptrdiff_t dst_stride, const InterpKernel *filter, int x0_q4,           \
-      int x_step_q4, int y0_q4, int y_step_q4, int w, int h) {               \
-    const int16_t *filter_row = filter[offset];                              \
-    (void)x0_q4;                                                             \
-    (void)x_step_q4;                                                         \
-    (void)y0_q4;                                                             \
-    (void)y_step_q4;                                                         \
-    assert(filter_row[3] != 128);                                            \
-    assert(step_q4 == 16);                                                   \
-    if (filter_row[0] | filter_row[1] | filter_row[6] | filter_row[7]) {     \
-      const int num_taps = 8;                                                \
-      while (w >= 16) {                                                      \
-        vpx_filter_block1d16_##dir##8_##avg##opt(src_start, src_stride, dst, \
-                                                 dst_stride, h, filter_row); \
-        src += 16;                                                           \
-        dst += 16;                                                           \
-        w -= 16;                                                             \
-      }                                                                      \
-      if (w == 8) {                                                          \
-        vpx_filter_block1d8_##dir##8_##avg##opt(src_start, src_stride, dst,  \
-                                                dst_stride, h, filter_row);  \
-      } else if (w == 4) {                                                   \
-        vpx_filter_block1d4_##dir##8_##avg##opt(src_start, src_stride, dst,  \
-                                                dst_stride, h, filter_row);  \
-      }                                                                      \
-      (void)num_taps;                                                        \
-    } else if (filter_row[2] | filter_row[5]) {                              \
-      const int num_taps = is_avg ? 8 : 4;                                   \
-      while (w >= 16) {                                                      \
-        vpx_filter_block1d16_##dir##4_##avg##opt(src_start, src_stride, dst, \
-                                                 dst_stride, h, filter_row); \
-        src += 16;                                                           \
-        dst += 16;                                                           \
-        w -= 16;                                                             \
-      }                                                                      \
-      if (w == 8) {                                                          \
-        vpx_filter_block1d8_##dir##4_##avg##opt(src_start, src_stride, dst,  \
-                                                dst_stride, h, filter_row);  \
-      } else if (w == 4) {                                                   \
-        vpx_filter_block1d4_##dir##4_##avg##opt(src_start, src_stride, dst,  \
-                                                dst_stride, h, filter_row);  \
-      }                                                                      \
-      (void)num_taps;                                                        \
-    } else {                                                                 \
-      const int num_taps = 2;                                                \
-      while (w >= 16) {                                                      \
-        vpx_filter_block1d16_##dir##2_##avg##opt(src_start, src_stride, dst, \
-                                                 dst_stride, h, filter_row); \
-        src += 16;                                                           \
-        dst += 16;                                                           \
-        w -= 16;                                                             \
-      }                                                                      \
-      if (w == 8) {                                                          \
-        vpx_filter_block1d8_##dir##2_##avg##opt(src_start, src_stride, dst,  \
-                                                dst_stride, h, filter_row);  \
-      } else if (w == 4) {                                                   \
-        vpx_filter_block1d4_##dir##2_##avg##opt(src_start, src_stride, dst,  \
-                                                dst_stride, h, filter_row);  \
-      }                                                                      \
-      (void)num_taps;                                                        \
-    }                                                                        \
+#define FUN_CONV_1D_BASE(name, offset, step_q4, dir, src_start, avg, opt, \
+                         is_avg, disp)                                    \
+  void vpx_convolve8_##name##_##opt(                                      \
+      const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,             \
+      ptrdiff_t dst_stride, const InterpKernel *filter, int x0_q4,        \
+      int x_step_q4, int y0_q4, int y_step_q4, int w, int h) {            \
+    const int16_t *filter_row = filter[offset];                           \
+    (void)x0_q4;                                                          \
+    (void)x_step_q4;                                                      \
+    (void)y0_q4;                                                          \
+    (void)y_step_q4;                                                      \
+    assert(filter_row[3] != 128);                                         \
+    assert(step_q4 == 16);                                                \
+    if (filter_row[0] | filter_row[1] | filter_row[6] | filter_row[7]) {  \
+      const int num_taps = 8;                                             \
+      disp(dir, 8, src_start, avg, opt);                                  \
+      (void)num_taps;                                                     \
+    } else if (filter_row[2] | filter_row[5]) {                           \
+      const int num_taps = is_avg ? 8 : 4;                                \
+      disp(dir, 4, src_start, avg, opt);                                  \
+      (void)num_taps;                                                     \
+    } else {                                                              \
+      const int num_taps = 2;                                             \
+      FUN_CONV_1D_TAIL(dir, 2, src_start, avg, opt);                      \
+      (void)num_taps;                                                     \
+    }                                                                     \
   }
+
+#define FUN_CONV_1D(name, offset, step_q4, dir, src_start, avg, opt, is_avg) \
+  FUN_CONV_1D_BASE(name, offset, step_q4, dir, src_start, avg, opt, is_avg,  \
+                   FUN_CONV_1D_TAIL)
+
+#define FUN_CONV_1D_W32(name, offset, step_q4, dir, src_start, avg, opt,    \
+                        is_avg)                                             \
+  FUN_CONV_1D_BASE(name, offset, step_q4, dir, src_start, avg, opt, is_avg, \
+                   FUN_CONV_1D_W32_LOOP)
 
 #define FUN_CONV_2D(avg, opt, is_avg)                                          \
   void vpx_convolve8_##avg##opt(                                               \
@@ -107,7 +108,7 @@ typedef void filter8_1dfunction(const uint8_t *src_ptr, ptrdiff_t src_pitch,
     assert(x_step_q4 == 16);                                                   \
     assert(y_step_q4 == 16);                                                   \
     if (filter_x[0] | filter_x[1] | filter_x[6] | filter_x[7]) {               \
-      DECLARE_ALIGNED(16, uint8_t, fdata2[64 * 71] VPX_UNINITIALIZED);         \
+      DECLARE_ALIGNED(32, uint8_t, fdata2[64 * 71] VPX_UNINITIALIZED);         \
       vpx_convolve8_horiz_##opt(src - 3 * src_stride, src_stride, fdata2, 64,  \
                                 filter, x0_q4, x_step_q4, y0_q4, y_step_q4, w, \
                                 h + 7);                                        \
@@ -116,7 +117,7 @@ typedef void filter8_1dfunction(const uint8_t *src_ptr, ptrdiff_t src_pitch,
                                       y_step_q4, w, h);                        \
     } else if (filter_x[2] | filter_x[5]) {                                    \
       const int num_taps = is_avg ? 8 : 4;                                     \
-      DECLARE_ALIGNED(16, uint8_t, fdata2[64 * 71] VPX_UNINITIALIZED);         \
+      DECLARE_ALIGNED(32, uint8_t, fdata2[64 * 71] VPX_UNINITIALIZED);         \
       vpx_convolve8_horiz_##opt(                                               \
           src - (num_taps / 2 - 1) * src_stride, src_stride, fdata2, 64,       \
           filter, x0_q4, x_step_q4, y0_q4, y_step_q4, w, h + num_taps - 1);    \
@@ -124,7 +125,7 @@ typedef void filter8_1dfunction(const uint8_t *src_ptr, ptrdiff_t src_pitch,
                                       dst, dst_stride, filter, x0_q4,          \
                                       x_step_q4, y0_q4, y_step_q4, w, h);      \
     } else {                                                                   \
-      DECLARE_ALIGNED(16, uint8_t, fdata2[64 * 65] VPX_UNINITIALIZED);         \
+      DECLARE_ALIGNED(32, uint8_t, fdata2[64 * 65] VPX_UNINITIALIZED);         \
       vpx_convolve8_horiz_##opt(src, src_stride, fdata2, 64, filter, x0_q4,    \
                                 x_step_q4, y0_q4, y_step_q4, w, h + 1);        \
       vpx_convolve8_##avg##vert_##opt(fdata2, 64, dst, dst_stride, filter,     \

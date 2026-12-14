@@ -58,6 +58,22 @@ static INLINE __m256i convolve8_horiz_16_avx2(const __m256i src,
   return convolve8_16_avx2(s, f);
 }
 
+static INLINE __m256i convolve8_vert_32_avx2(const __m256i *const r,
+                                             const __m256i *const f) {
+  __m256i s[4], lo, hi;
+  s[0] = _mm256_unpacklo_epi8(r[0], r[1]);
+  s[1] = _mm256_unpacklo_epi8(r[2], r[3]);
+  s[2] = _mm256_unpacklo_epi8(r[4], r[5]);
+  s[3] = _mm256_unpacklo_epi8(r[6], r[7]);
+  lo = convolve8_16_avx2(s, f);
+  s[0] = _mm256_unpackhi_epi8(r[0], r[1]);
+  s[1] = _mm256_unpackhi_epi8(r[2], r[3]);
+  s[2] = _mm256_unpackhi_epi8(r[4], r[5]);
+  s[3] = _mm256_unpackhi_epi8(r[6], r[7]);
+  hi = convolve8_16_avx2(s, f);
+  return _mm256_packus_epi16(lo, hi);
+}
+
 // Mark _avg wrappers VPX_NOINLINE so the shared _x body is not inlined twice
 // in FUN_CONV_1D (once for 8-tap and once via {h,v}4_avg -> {h,v}8_avg
 // aliases). Non-avg wrappers have a single call site and stay plain static.
@@ -404,6 +420,162 @@ static INLINE void vpx_filter_block1d16_v8_x_avx2(
 }
 
 FILTER_BLOCK1D_X_WRAPPERS(16, v)
+
+static INLINE void vpx_filter_block1d32_h8_x_avx2(
+    const uint8_t *src_ptr, ptrdiff_t src_pixels_per_line, uint8_t *output_ptr,
+    ptrdiff_t output_pitch, uint32_t output_height, const int16_t *filter,
+    const int avg) {
+  __m256i f[4], filt[4];
+  assert(output_height > 0);
+  shuffle_filter_avx2(filter, f);
+  filt[0] = _mm256_load_si256((const __m256i *)filt1_global_avx2);
+  filt[1] = _mm256_load_si256((const __m256i *)filt2_global_avx2);
+  filt[2] = _mm256_load_si256((const __m256i *)filt3_global_avx2);
+  filt[3] = _mm256_load_si256((const __m256i *)filt4_global_avx2);
+
+  do {
+    // 256-bit shuffles operate per 128-bit lane, so src0 produces pixels
+    // 0..7 | 16..23 and src1 produces 8..15 | 24..31; _mm256_packus_epi16
+    // interleaves the 64-bit halves of each lane back into contiguous 0..31.
+    const __m256i src0 = _mm256_loadu_si256((const __m256i *)(src_ptr - 3));
+    const __m256i src1 = _mm256_loadu_si256((const __m256i *)(src_ptr + 5));
+    const __m256i out0 = convolve8_horiz_16_avx2(src0, filt, f);
+    const __m256i out1 = convolve8_horiz_16_avx2(src1, filt, f);
+    __m256i out = _mm256_packus_epi16(out0, out1);
+    if (avg) {
+      out =
+          _mm256_avg_epu8(out, _mm256_loadu_si256((const __m256i *)output_ptr));
+    }
+    _mm256_storeu_si256((__m256i *)output_ptr, out);
+
+    src_ptr += src_pixels_per_line;
+    output_ptr += output_pitch;
+  } while (--output_height > 0);
+}
+
+FILTER_BLOCK1D_X_WRAPPERS(32, h)
+
+static INLINE void vpx_filter_block1d32_v8_x_avx2(
+    const uint8_t *src_ptr, ptrdiff_t src_pitch, uint8_t *output_ptr,
+    ptrdiff_t out_pitch, uint32_t output_height, const int16_t *filter,
+    const int avg) {
+  __m256i f[4];
+  __m256i r0, r1, r2, r3, r4, r5, r6;
+
+  assert(output_height > 0);
+  shuffle_filter_avx2(filter, f);
+
+  r0 = _mm256_loadu_si256((const __m256i *)(src_ptr + 0 * src_pitch));
+  r1 = _mm256_loadu_si256((const __m256i *)(src_ptr + 1 * src_pitch));
+  r2 = _mm256_loadu_si256((const __m256i *)(src_ptr + 2 * src_pitch));
+  r3 = _mm256_loadu_si256((const __m256i *)(src_ptr + 3 * src_pitch));
+  r4 = _mm256_loadu_si256((const __m256i *)(src_ptr + 4 * src_pitch));
+  r5 = _mm256_loadu_si256((const __m256i *)(src_ptr + 5 * src_pitch));
+  r6 = _mm256_loadu_si256((const __m256i *)(src_ptr + 6 * src_pitch));
+  src_ptr += 7 * src_pitch;
+
+  do {
+    const __m256i r7 = _mm256_loadu_si256((const __m256i *)src_ptr);
+    const __m256i rows[8] = { r0, r1, r2, r3, r4, r5, r6, r7 };
+    __m256i res = convolve8_vert_32_avx2(rows, f);
+
+    if (avg) {
+      res =
+          _mm256_avg_epu8(res, _mm256_loadu_si256((const __m256i *)output_ptr));
+    }
+    _mm256_storeu_si256((__m256i *)output_ptr, res);
+
+    r0 = r1;
+    r1 = r2;
+    r2 = r3;
+    r3 = r4;
+    r4 = r5;
+    r5 = r6;
+    r6 = r7;
+    src_ptr += src_pitch;
+    output_ptr += out_pitch;
+  } while (--output_height > 0);
+}
+
+FILTER_BLOCK1D_X_WRAPPERS(32, v)
+
+static void vpx_filter_block1d32_h4_avx2(const uint8_t *src_ptr,
+                                         ptrdiff_t src_stride, uint8_t *dst_ptr,
+                                         ptrdiff_t dst_stride, uint32_t height,
+                                         const int16_t *kernel) {
+  __m256i kernel_reg_23, kernel_reg_45;
+  const __m256i reg_32 = _mm256_set1_epi16(32);
+  const __m256i idx_shift_0 =
+      _mm256_load_si256((const __m256i *)filt1_global_avx2);
+  const __m256i idx_shift_2 =
+      _mm256_load_si256((const __m256i *)filt2_global_avx2);
+
+  src_ptr -= 1;
+  assert(height > 0);
+  shuffle_filter4_avx2(kernel, &kernel_reg_23, &kernel_reg_45);
+
+  do {
+    // Per-lane 128-bit shuffles yield pixels 0..7 | 16..23 from src0 and
+    // 8..15 | 24..31 from src1; _mm256_packus_epi16 packs them into 0..31.
+    const __m256i src0 = _mm256_loadu_si256((const __m256i *)src_ptr);
+    const __m256i src1 = _mm256_loadu_si256((const __m256i *)(src_ptr + 8));
+    __m256i dst_first = _mm256_adds_epi16(
+        _mm256_maddubs_epi16(_mm256_shuffle_epi8(src0, idx_shift_0),
+                             kernel_reg_23),
+        _mm256_maddubs_epi16(_mm256_shuffle_epi8(src0, idx_shift_2),
+                             kernel_reg_45));
+    __m256i dst_second = _mm256_adds_epi16(
+        _mm256_maddubs_epi16(_mm256_shuffle_epi8(src1, idx_shift_0),
+                             kernel_reg_23),
+        _mm256_maddubs_epi16(_mm256_shuffle_epi8(src1, idx_shift_2),
+                             kernel_reg_45));
+
+    dst_first = mm256_round_epi16(&dst_first, &reg_32, 6);
+    dst_second = mm256_round_epi16(&dst_second, &reg_32, 6);
+    _mm256_storeu_si256((__m256i *)dst_ptr,
+                        _mm256_packus_epi16(dst_first, dst_second));
+
+    src_ptr += src_stride;
+    dst_ptr += dst_stride;
+  } while (--height > 0);
+}
+
+static void vpx_filter_block1d32_v4_avx2(const uint8_t *src_ptr,
+                                         ptrdiff_t src_stride, uint8_t *dst_ptr,
+                                         ptrdiff_t dst_stride, uint32_t height,
+                                         const int16_t *kernel) {
+  __m256i kernel_reg_23, kernel_reg_45;
+  const __m256i reg_32 = _mm256_set1_epi16(32);
+  __m256i r0, r1, r2;
+
+  assert(height > 0);
+  shuffle_filter4_avx2(kernel, &kernel_reg_23, &kernel_reg_45);
+
+  r0 = _mm256_loadu_si256((const __m256i *)(src_ptr + 0 * src_stride));
+  r1 = _mm256_loadu_si256((const __m256i *)(src_ptr + 1 * src_stride));
+  r2 = _mm256_loadu_si256((const __m256i *)(src_ptr + 2 * src_stride));
+  src_ptr += 3 * src_stride;
+
+  do {
+    const __m256i r3 = _mm256_loadu_si256((const __m256i *)src_ptr);
+    __m256i res_lo = _mm256_adds_epi16(
+        _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r0, r1), kernel_reg_23),
+        _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r2, r3), kernel_reg_45));
+    __m256i res_hi = _mm256_adds_epi16(
+        _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r0, r1), kernel_reg_23),
+        _mm256_maddubs_epi16(_mm256_unpackhi_epi8(r2, r3), kernel_reg_45));
+    res_lo = mm256_round_epi16(&res_lo, &reg_32, 6);
+    res_hi = mm256_round_epi16(&res_hi, &reg_32, 6);
+    _mm256_storeu_si256((__m256i *)dst_ptr,
+                        _mm256_packus_epi16(res_lo, res_hi));
+
+    r0 = r1;
+    r1 = r2;
+    r2 = r3;
+    src_ptr += src_stride;
+    dst_ptr += dst_stride;
+  } while (--height > 0);
+}
 
 static void vpx_filter_block1d16_h4_avx2(const uint8_t *src_ptr,
                                          ptrdiff_t src_stride, uint8_t *dst_ptr,
@@ -1306,6 +1478,8 @@ filter8_1dfunction vpx_filter_block1d4_h2_avg_ssse3;
 #define vpx_filter_block1d4_v2_avg_avx2 vpx_filter_block1d4_v2_avg_ssse3
 #define vpx_filter_block1d4_h2_avg_avx2 vpx_filter_block1d4_h2_avg_ssse3
 
+#define vpx_filter_block1d32_v4_avg_avx2 vpx_filter_block1d32_v8_avg_avx2
+#define vpx_filter_block1d32_h4_avg_avx2 vpx_filter_block1d32_h8_avg_avx2
 #define vpx_filter_block1d16_v4_avg_avx2 vpx_filter_block1d16_v8_avg_avx2
 #define vpx_filter_block1d16_h4_avg_avx2 vpx_filter_block1d16_h8_avg_avx2
 #define vpx_filter_block1d8_v4_avg_avx2 vpx_filter_block1d8_v8_avg_avx2
@@ -1332,12 +1506,12 @@ filter8_1dfunction vpx_filter_block1d4_h2_avg_ssse3;
 //                                   const InterpKernel *filter, int x0_q4,
 //                                   int32_t x_step_q4, int y0_q4,
 //                                   int y_step_q4, int w, int h);
-FUN_CONV_1D(horiz, x0_q4, x_step_q4, h, src, , avx2, 0)
-FUN_CONV_1D(vert, y0_q4, y_step_q4, v, src - src_stride * (num_taps / 2 - 1), ,
-            avx2, 0)
-FUN_CONV_1D(avg_horiz, x0_q4, x_step_q4, h, src, avg_, avx2, 1)
-FUN_CONV_1D(avg_vert, y0_q4, y_step_q4, v,
-            src - src_stride * (num_taps / 2 - 1), avg_, avx2, 1)
+FUN_CONV_1D_W32(horiz, x0_q4, x_step_q4, h, src, , avx2, 0)
+FUN_CONV_1D_W32(vert, y0_q4, y_step_q4, v,
+                src - src_stride * (num_taps / 2 - 1), , avx2, 0)
+FUN_CONV_1D_W32(avg_horiz, x0_q4, x_step_q4, h, src, avg_, avx2, 1)
+FUN_CONV_1D_W32(avg_vert, y0_q4, y_step_q4, v,
+                src - src_stride * (num_taps / 2 - 1), avg_, avx2, 1)
 
 // void vpx_convolve8_avx2(const uint8_t *src, ptrdiff_t src_stride,
 //                          uint8_t *dst, ptrdiff_t dst_stride,
