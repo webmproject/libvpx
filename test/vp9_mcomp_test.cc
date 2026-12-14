@@ -18,10 +18,12 @@
 #include "gtest/gtest.h"
 
 #include "./vp9_rtcd.h"
+#include "test/register_state_check.h"
 #include "vp9/common/vp9_entropymv.h"
 #include "vp9/encoder/vp9_encoder.h"
 #include "vp9/encoder/vp9_mcomp.h"
 #include "vpx_config.h"
+#include "vpx_ports/compiler_attributes.h"
 
 namespace {
 
@@ -34,7 +36,8 @@ struct MockSadState {
   uint8_t pre_buf[kPreRows * kPreStride];
   uint8_t *origin_ptr;
   unsigned int grid[kPreRows][kPreStride];
-  int sdx4df_calls;
+  int sdx4df_calls = 0;
+  int sdf_calls = 0;
 };
 
 MockSadState *g_mock_sad = nullptr;
@@ -59,6 +62,7 @@ unsigned int MockSdf(const uint8_t *src, int src_stride, const uint8_t *ref,
   (void)src;
   (void)src_stride;
   (void)ref_stride;
+  if (g_mock_sad != nullptr) ++g_mock_sad->sdf_calls;
   return LookupMockSad(ref);
 }
 
@@ -82,8 +86,7 @@ struct MockMbFixture {
   search_site_config cfg;
   vp9_sad_fn_ptr_t fns;
 
-  MockMbFixture() {
-    std::memset(&sad, 0, sizeof(sad));
+  MockMbFixture() : sad{} {
     std::memset(&x, 0, sizeof(x));
     for (auto &row : sad.grid) {
       for (unsigned int &cell : row) cell = 10000u;
@@ -286,6 +289,62 @@ int ReferenceRefiningSearchSad(const MACROBLOCK *x, MV *ref_mv,
   return static_cast<int>(best_sad);
 }
 
+VPX_NO_UNSIGNED_OVERFLOW_CHECK uint32_t NextU32(uint64_t *rng) {
+  *rng = *rng * 6364136223846793005ULL + 1442695040888963407ULL;
+  return static_cast<uint32_t>(*rng >> 32);
+}
+
+int NextRange(uint64_t *rng, int lo, int hi) {
+  return lo +
+         static_cast<int>(NextU32(rng) % static_cast<uint32_t>(hi - lo + 1));
+}
+
+struct RandomTrialParams {
+  MV center;
+  MV ref;
+  int sp;
+  int sadpb;
+  uint32_t start_sad;
+};
+
+RandomTrialParams SetupRandomTrial(MockMbFixture *fix, uint64_t *rng) {
+  RandomTrialParams params;
+  if ((NextU32(rng) & 1) == 0) {
+    vp9_init_dsmotion_compensation(&fix->cfg, MockSadState::kPreStride);
+  } else {
+    vp9_init3smotion_compensation(&fix->cfg, MockSadState::kPreStride);
+  }
+  for (int k = 0; k < 4; ++k) {
+    fix->x.nmvjointsadcost[k] = NextRange(rng, 0, 700);
+  }
+  for (int i = -160; i <= 160; ++i) {
+    fix->x.nmvsadcost[0][i] = NextRange(rng, 0, 600);
+    fix->x.nmvsadcost[1][i] = NextRange(rng, 0, 600);
+  }
+  // Fill active [-128, 128] x [-128, 128] SAD region around origin.
+  for (int r = -128; r <= 128; ++r) {
+    for (int c = -128; c <= 128; ++c) {
+      fix->SetGridSad(r, c, static_cast<unsigned int>(NextRange(rng, 0, 400)));
+    }
+  }
+  params.center = { static_cast<int16_t>(NextRange(rng, -16, 16) * 8),
+                    static_cast<int16_t>(NextRange(rng, -16, 16) * 8) };
+  params.ref = { static_cast<int16_t>(NextRange(rng, -20, 20)),
+                 static_cast<int16_t>(NextRange(rng, -20, 20)) };
+  params.sp = NextRange(rng, MAX_MVSEARCH_STEPS - 4, MAX_MVSEARCH_STEPS - 1);
+  params.sadpb = NextRange(rng, 0, 256);
+  params.start_sad = static_cast<uint32_t>(NextRange(rng, 0, 600));
+  if ((NextU32(rng) % 5) == 0) {
+    fix->SetMvLimits(params.ref.col - NextRange(rng, 1, 6),
+                     params.ref.col + NextRange(rng, 1, 6),
+                     params.ref.row - NextRange(rng, 1, 6),
+                     params.ref.row + NextRange(rng, 1, 6));
+  } else {
+    fix->SetMvLimits(-120, 120, -120, 120);
+  }
+  return params;
+}
+
 class MotionVectorFullPelTest : public ::testing::Test {
  protected:
   void SetUp() override { fixture_.reset(new MockMbFixture()); }
@@ -298,115 +357,45 @@ class MotionVectorFullPelTest : public ::testing::Test {
   std::unique_ptr<MockMbFixture> fixture_;
 };
 
-TEST_F(MotionVectorFullPelTest, SadThreshBoundaryAndStrictTieBreak) {
+TEST_F(MotionVectorFullPelTest, RefiningSearchTieBreakAndThreshClamp) {
   MockMbFixture &fix = f();
-  const int sp = MAX_MVSEARCH_STEPS - 1;
   const MV center = { 0, 0 };
-  MV ref = { 0, 0 };
-  MV best = { 0, 0 };
-  int num00 = 0;
-  // For sadpb = 64, min nonzero MV cost at offset +-1:
-  // (300 + 128 + 32) * 64 / 512 = 57.5 -> rounded = 58.
   const int sadpb = 64;
-  const uint32_t start_sad = 200;
 
-  // Case 1: sad == bestsad - 58 == 142 => 142 + 58 == 200 == start_sad -> NO
-  // update (strict <).
-  fix.SetGridSad(-1, 0, 142);
-  fix.SetGridSad(1, 0, 142);
-  fix.SetGridSad(0, -1, 142);
-  fix.SetGridSad(0, 1, 142);
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, start_sad, &best,
-                                     sp, sadpb, &num00, &fix.fns, &center),
-            200);
-  EXPECT_EQ(best.row, 0);
-  EXPECT_EQ(best.col, 0);
-
-  // Case 2: sad == 141 => 141 + 58 == 199 < 200, equal tie across all 4 sites
-  // must pick t=0 (-1, 0).
-  fix.SetGridSad(-1, 0, 141);
-  fix.SetGridSad(1, 0, 141);
-  fix.SetGridSad(0, -1, 141);
-  fix.SetGridSad(0, 1, 141);
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, start_sad, &best,
-                                     sp, sadpb, &num00, &fix.fns, &center),
-            199);
-  EXPECT_EQ(best.row, -1);
-  EXPECT_EQ(best.col, 0);
-
-  // Case 3: Refining search tie-break t=2 (0, 1) vs t=3 (1, 0) picks t=2.
+  // Refining search tie-break t=2 (0, 1) vs t=3 (1, 0) picks t=2.
   fix.SetGridSad(0, 0, 300);
   fix.SetGridSad(-1, 0, 500);
   fix.SetGridSad(0, -1, 500);
   fix.SetGridSad(0, 1, 141);
   fix.SetGridSad(1, 0, 141);
-  ref = { 0, 0 };
+  MV ref = { 0, 0 };
   EXPECT_EQ(vp9_refining_search_sad(&fix.x, &ref, sadpb, 1, &fix.fns, &center),
             199);
   EXPECT_EQ(ref.row, 0);
   EXPECT_EQ(ref.col, 1);
-}
 
-TEST_F(MotionVectorFullPelTest, SadThreshClampsWhenStartSadBelowMinErrCost) {
-  MockMbFixture &fix = f();
-  const int sp = MAX_MVSEARCH_STEPS - 1;
-  const MV center = { 0, 0 };
-  MV ref = { 0, 0 };
-  MV best = { 0, 0 };
-  int num00 = 0;
-  // At sadpb = 64, min_err_cost = 58 > start_sad = 20, so sad_thresh = 0.
+  // Set MV_JOINT_ZERO cost = 0 and center SAD = 15 so best_sad = 15 <
+  // min_err_cost = 20, forcing the : 0 clamp in sad_thresh.
+  fix.x.nmvjointsadcost[0] = 0;
+  fix.SetGridSad(0, 0, 15);
   fix.SetGridSad(-1, 0, 0);
   fix.SetGridSad(1, 0, 0);
   fix.SetGridSad(0, -1, 0);
   fix.SetGridSad(0, 1, 0);
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, 20, &best, sp, 64,
-                                     &num00, &fix.fns, &center),
-            20);
-  EXPECT_EQ(best.row, 0);
-  EXPECT_EQ(best.col, 0);
-  // In refining search, set MV_JOINT_ZERO cost = 0 and center SAD = 15 so
-  // best_sad = 15 < min_err_cost = 20, forcing the : 0 clamp in sad_thresh.
-  fix.x.nmvjointsadcost[0] = 0;
-  fix.SetGridSad(0, 0, 15);
-  EXPECT_EQ(vp9_refining_search_sad(&fix.x, &ref, 64, 1, &fix.fns, &center),
+  ref = { 0, 0 };
+  EXPECT_EQ(vp9_refining_search_sad(&fix.x, &ref, sadpb, 1, &fix.fns, &center),
             15);
   EXPECT_EQ(ref.row, 0);
   EXPECT_EQ(ref.col, 0);
 }
 
-TEST_F(MotionVectorFullPelTest, NonZeroDiffAsymmetricCostsAndZeroCandidate) {
+TEST_F(MotionVectorFullPelTest, RefiningSearchZeroCandidate) {
   MockMbFixture &fix = f();
-  const int sp = MAX_MVSEARCH_STEPS - 1;
   for (int i = 0; i < 2 * MV_MAX; ++i) {
     const int d = i - MV_MAX;
     fix.cost_r[i] = d == 0 ? 0 : (d < 0 ? 80 - d * 40 : 120 + d * 20);
     fix.cost_c[i] = d == 0 ? 0 : (d < 0 ? 300 - d * 10 : 20 + d * 5);
   }
-  // Subcase A: center = (16, -24) -> fcenter = (2, -3), ref = (4, 0) -> (dr,
-  // dc) = (2, 3), exercising asymmetric cost0 != cost1 and nonzero offsets.
-  const MV center_a = { 16, -24 };
-  MV ref_a = { 4, 0 };
-  MV best_a = { 0, 0 };
-  int num00 = 0;
-  fix.SetGridSad(3, 0, 90);
-  fix.SetGridSad(5, 0, 150);
-  fix.SetGridSad(4, -1, 80);
-  fix.SetGridSad(4, 1, 150);
-  const int got_a =
-      vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref_a, 300, &best_a, sp, 64,
-                               &num00, &fix.fns, &center_a);
-  MV ref_a_copy = ref_a;
-  MV exp_best_a = { 0, 0 };
-  int exp_num00 = 0;
-  const int exp_a =
-      ReferenceDiamondSearchSad(&fix.x, &fix.cfg, &ref_a_copy, 300, &exp_best_a,
-                                sp, 64, &exp_num00, &fix.fns, &center_a);
-  EXPECT_EQ(got_a, exp_a);
-  EXPECT_EQ(best_a.row, exp_best_a.row);
-  EXPECT_EQ(best_a.col, exp_best_a.col);
-
-  // Subcase B: candidate lands on (0, 0) with fcenter = (0, 0) hitting
-  // nmvjointsadcost[0], tested with both high and zero joint0 costs.
   const MV zero_center = { 0, 0 };
   for (int joint0 : { 0, 600 }) {
     fix.x.nmvjointsadcost[0] = joint0;
@@ -430,65 +419,6 @@ TEST_F(MotionVectorFullPelTest, NonZeroDiffAsymmetricCostsAndZeroCandidate) {
       EXPECT_EQ(ref_b.col, 0);
     }
   }
-}
-
-TEST_F(MotionVectorFullPelTest, NStepEightSiteDiagThreshAndTightening) {
-  MockMbFixture &fix = f();
-  vp9_init3smotion_compensation(&fix.cfg, MockSadState::kPreStride);
-  const int sp = MAX_MVSEARCH_STEPS - 1;
-  const MV center = { 0, 0 };
-  MV ref = { 0, 0 };
-  MV best = { 0, 0 };
-  int num00 = 0;
-  const int sadpb = 64;
-  const uint32_t start_sad = 200;
-
-  // For sadpb = 64, min diagonal MV cost at (+-1, +-1):
-  // (300 + 160 + 160) * 64 / 512 = 77.5 -> rounded = 78.
-  fix.SetGridSad(-1, 0, 500);
-  fix.SetGridSad(1, 0, 500);
-  fix.SetGridSad(0, -1, 500);
-  fix.SetGridSad(0, 1, 500);
-  fix.SetGridSad(-1, -1, 122);
-  fix.SetGridSad(-1, 1, 122);
-  fix.SetGridSad(1, -1, 122);
-  fix.SetGridSad(1, 1, 122);
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, start_sad, &best,
-                                     sp, sadpb, &num00, &fix.fns, &center),
-            200);
-  EXPECT_EQ(best.row, 0);
-  EXPECT_EQ(best.col, 0);
-
-  fix.SetGridSad(-1, -1, 121);
-  fix.SetGridSad(-1, 1, 121);
-  fix.SetGridSad(1, -1, 121);
-  fix.SetGridSad(1, 1, 121);
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, start_sad, &best,
-                                     sp, sadpb, &num00, &fix.fns, &center),
-            199);
-  EXPECT_EQ(best.row, -1);
-  EXPECT_EQ(best.col, -1);
-
-  // j == 0 improves bestsad to 158 at (0, 1); j == 4 tightens sad_thresh to 80.
-  fix.SetGridSad(0, 1, 100);
-  fix.SetGridSad(-1, -1, 80);
-  fix.SetGridSad(-1, 1, 80);
-  fix.SetGridSad(1, -1, 80);
-  fix.SetGridSad(1, 1, 80);
-  best = { 0, 0 };
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, start_sad, &best,
-                                     sp, sadpb, &num00, &fix.fns, &center),
-            158);
-  EXPECT_EQ(best.row, 0);
-  EXPECT_EQ(best.col, 1);
-
-  fix.SetGridSad(1, -1, 79);
-  best = { 0, 0 };
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, start_sad, &best,
-                                     sp, sadpb, &num00, &fix.fns, &center),
-            157);
-  EXPECT_EQ(best.row, 1);
-  EXPECT_EQ(best.col, -1);
 }
 
 TEST_F(MotionVectorFullPelTest, RefiningSearchAsymmetricTieBreakAndThresh) {
@@ -527,26 +457,6 @@ TEST_F(MotionVectorFullPelTest, RefiningSearchAsymmetricTieBreakAndThresh) {
   EXPECT_EQ(ref.col, 0);
 }
 
-TEST_F(MotionVectorFullPelTest, MvLimitsBoundaryAllInZero) {
-  MockMbFixture &fix = f();
-  const int sp = MAX_MVSEARCH_STEPS - 1;
-  const MV center = { 0, 0 };
-  MV ref = { 0, 0 };
-  MV best = { 0, 0 };
-  int num00 = 0;
-  fix.SetMvLimits(0, 1, 0, 1);  // Only (0, 0), (1, 0), (0, 1) are in bounds.
-  fix.SetGridSad(-1, 0, 1);
-  fix.SetGridSad(0, -1, 1);
-  fix.SetGridSad(1, 0, 100);
-  fix.SetGridSad(0, 1, 80);
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, 200, &best, sp, 64,
-                                     &num00, &fix.fns, &center),
-            138);
-  EXPECT_EQ(best.row, 0);
-  EXPECT_EQ(best.col, 1);
-  EXPECT_EQ(fix.sad.sdx4df_calls, 0);
-}
-
 TEST_F(MotionVectorFullPelTest, RefiningSearchMvLimitsBoundaryAllInZero) {
   MockMbFixture &fix = f();
   const MV center = { 0, 0 };
@@ -564,7 +474,221 @@ TEST_F(MotionVectorFullPelTest, RefiningSearchMvLimitsBoundaryAllInZero) {
   EXPECT_EQ(fix.sad.sdx4df_calls, 0);
 }
 
-TEST_F(MotionVectorFullPelTest, ZeroedSearchSiteConfigAndZeroSteps) {
+TEST_F(MotionVectorFullPelTest,
+       RefiningSearchRandomizedDifferentialMatchesReference) {
+  MockMbFixture &fix = f();
+  uint64_t rng = 0x5eed1234u;
+  for (int trial = 0; trial < 300; ++trial) {
+    const RandomTrialParams params = SetupRandomTrial(&fix, &rng);
+    MV r_got = params.ref;
+    MV r_exp = params.ref;
+    const int search_range = NextRange(&rng, 1, 5);
+    const int r_got_sad = vp9_refining_search_sad(
+        &fix.x, &r_got, params.sadpb, search_range, &fix.fns, &params.center);
+    const int r_exp_sad = ReferenceRefiningSearchSad(
+        &fix.x, &r_exp, params.sadpb, search_range, &fix.fns, &params.center);
+    ASSERT_EQ(r_got_sad, r_exp_sad) << "refining trial=" << trial;
+    ASSERT_EQ(r_got.row, r_exp.row) << "refining trial=" << trial;
+    ASSERT_EQ(r_got.col, r_exp.col) << "refining trial=" << trial;
+  }
+}
+
+class Vp9DiamondSearchSadTest
+    : public ::testing::TestWithParam<vp9_diamond_search_fn_t> {
+ protected:
+  void SetUp() override {
+    fixture_.reset(new MockMbFixture());
+    fn_ = GetParam();
+  }
+
+  void TearDown() override { fixture_.reset(); }
+
+  MockMbFixture &f() { return *fixture_; }
+
+  int RunDiamond(const search_site_config *cfg, const MV &ref_mv,
+                 uint32_t start_mv_sad, MV *best_mv, int search_param,
+                 int sad_per_bit, int *num00, const MV &center_mv) {
+    MV ref = ref_mv;
+    int sad = 0;
+    ASM_REGISTER_STATE_CHECK(sad = fn_(&f().x, cfg, &ref, start_mv_sad, best_mv,
+                                       search_param, sad_per_bit, num00,
+                                       &f().fns, &center_mv));
+    return sad;
+  }
+
+  int RunDiamond(const MV &ref_mv, uint32_t start_mv_sad, MV *best_mv,
+                 int search_param, int sad_per_bit, int *num00,
+                 const MV &center_mv) {
+    return RunDiamond(&f().cfg, ref_mv, start_mv_sad, best_mv, search_param,
+                      sad_per_bit, num00, center_mv);
+  }
+
+ private:
+  std::unique_ptr<MockMbFixture> fixture_;
+  vp9_diamond_search_fn_t fn_ = nullptr;
+};
+
+TEST_P(Vp9DiamondSearchSadTest, SadThreshBoundaryAndStrictTieBreak) {
+  MockMbFixture &fix = f();
+  const int sp = MAX_MVSEARCH_STEPS - 1;
+  const MV center = { 0, 0 };
+  const MV ref = { 0, 0 };
+  MV best = { 0, 0 };
+  int num00 = 0;
+  // For sadpb = 64, min nonzero MV cost at offset +-1:
+  // (300 + 128 + 32) * 64 / 512 = 57.5 -> rounded = 58.
+  const int sadpb = 64;
+  const uint32_t start_sad = 200;
+
+  // Case 1: sad == bestsad - 58 == 142 => 142 + 58 == 200 == start_sad -> NO
+  // update (strict <).
+  fix.SetGridSad(-1, 0, 142);
+  fix.SetGridSad(1, 0, 142);
+  fix.SetGridSad(0, -1, 142);
+  fix.SetGridSad(0, 1, 142);
+  EXPECT_EQ(RunDiamond(ref, start_sad, &best, sp, sadpb, &num00, center), 200);
+  EXPECT_EQ(best.row, 0);
+  EXPECT_EQ(best.col, 0);
+  EXPECT_EQ(num00, 1);
+
+  // Case 2: sad == 141 => 141 + 58 == 199 < 200, equal tie across all 4 sites
+  // must pick t=0 (-1, 0).
+  fix.SetGridSad(-1, 0, 141);
+  fix.SetGridSad(1, 0, 141);
+  fix.SetGridSad(0, -1, 141);
+  fix.SetGridSad(0, 1, 141);
+  EXPECT_EQ(RunDiamond(ref, start_sad, &best, sp, sadpb, &num00, center), 199);
+  EXPECT_EQ(best.row, -1);
+  EXPECT_EQ(best.col, 0);
+  EXPECT_EQ(num00, 0);
+}
+
+TEST_P(Vp9DiamondSearchSadTest, SadThreshClampsWhenStartSadBelowMinErrCost) {
+  MockMbFixture &fix = f();
+  const int sp = MAX_MVSEARCH_STEPS - 1;
+  const MV center = { 0, 0 };
+  const MV ref = { 0, 0 };
+  MV best = { 0, 0 };
+  int num00 = 0;
+  // At sadpb = 64, min_err_cost = 58 > start_sad = 20, so sad_thresh = 0.
+  fix.SetGridSad(-1, 0, 0);
+  fix.SetGridSad(1, 0, 0);
+  fix.SetGridSad(0, -1, 0);
+  fix.SetGridSad(0, 1, 0);
+  EXPECT_EQ(RunDiamond(ref, 20, &best, sp, 64, &num00, center), 20);
+  EXPECT_EQ(best.row, 0);
+  EXPECT_EQ(best.col, 0);
+}
+
+TEST_P(Vp9DiamondSearchSadTest, NonZeroDiffAsymmetricCosts) {
+  MockMbFixture &fix = f();
+  const int sp = MAX_MVSEARCH_STEPS - 1;
+  for (int i = 0; i < 2 * MV_MAX; ++i) {
+    const int d = i - MV_MAX;
+    fix.cost_r[i] = d == 0 ? 0 : (d < 0 ? 80 - d * 40 : 120 + d * 20);
+    fix.cost_c[i] = d == 0 ? 0 : (d < 0 ? 300 - d * 10 : 20 + d * 5);
+  }
+  const MV center_a = { 16, -24 };
+  const MV ref_a = { 4, 0 };
+  MV best_a = { 0, 0 };
+  int num00 = 0;
+  fix.SetGridSad(3, 0, 90);
+  fix.SetGridSad(5, 0, 150);
+  fix.SetGridSad(4, -1, 80);
+  fix.SetGridSad(4, 1, 150);
+  const int got_a = RunDiamond(ref_a, 300, &best_a, sp, 64, &num00, center_a);
+  MV ref_a_copy = ref_a;
+  MV exp_best_a = { 0, 0 };
+  int exp_num00 = 0;
+  const int exp_a =
+      ReferenceDiamondSearchSad(&fix.x, &fix.cfg, &ref_a_copy, 300, &exp_best_a,
+                                sp, 64, &exp_num00, &fix.fns, &center_a);
+  EXPECT_EQ(got_a, exp_a);
+  EXPECT_EQ(best_a.row, exp_best_a.row);
+  EXPECT_EQ(best_a.col, exp_best_a.col);
+  EXPECT_EQ(num00, exp_num00);
+}
+
+TEST_P(Vp9DiamondSearchSadTest, NStepEightSiteDiagThreshAndTightening) {
+  MockMbFixture &fix = f();
+  vp9_init3smotion_compensation(&fix.cfg, MockSadState::kPreStride);
+  const int sp = MAX_MVSEARCH_STEPS - 1;
+  const MV center = { 0, 0 };
+  const MV ref = { 0, 0 };
+  MV best = { 0, 0 };
+  int num00 = 0;
+  const int sadpb = 64;
+  const uint32_t start_sad = 200;
+
+  // For sadpb = 64, min diagonal MV cost at (+-1, +-1):
+  // (300 + 160 + 160) * 64 / 512 = 77.5 -> rounded = 78.
+  fix.SetGridSad(-1, 0, 500);
+  fix.SetGridSad(1, 0, 500);
+  fix.SetGridSad(0, -1, 500);
+  fix.SetGridSad(0, 1, 500);
+  fix.SetGridSad(-1, -1, 122);
+  fix.SetGridSad(-1, 1, 122);
+  fix.SetGridSad(1, -1, 122);
+  fix.SetGridSad(1, 1, 122);
+  EXPECT_EQ(RunDiamond(ref, start_sad, &best, sp, sadpb, &num00, center), 200);
+  EXPECT_EQ(best.row, 0);
+  EXPECT_EQ(best.col, 0);
+
+  fix.SetGridSad(-1, -1, 121);
+  fix.SetGridSad(-1, 1, 121);
+  fix.SetGridSad(1, -1, 121);
+  fix.SetGridSad(1, 1, 121);
+  EXPECT_EQ(RunDiamond(ref, start_sad, &best, sp, sadpb, &num00, center), 199);
+  EXPECT_EQ(best.row, -1);
+  EXPECT_EQ(best.col, -1);
+
+  // j == 0 improves bestsad to 158 at (0, 1); j == 4 tightens sad_thresh to 80.
+  fix.SetGridSad(0, 1, 100);
+  fix.SetGridSad(-1, -1, 80);
+  fix.SetGridSad(-1, 1, 80);
+  fix.SetGridSad(1, -1, 80);
+  fix.SetGridSad(1, 1, 80);
+  best = { 0, 0 };
+  EXPECT_EQ(RunDiamond(ref, start_sad, &best, sp, sadpb, &num00, center), 158);
+  EXPECT_EQ(best.row, 0);
+  EXPECT_EQ(best.col, 1);
+
+  fix.SetGridSad(1, -1, 79);
+  best = { 0, 0 };
+  EXPECT_EQ(RunDiamond(ref, start_sad, &best, sp, sadpb, &num00, center), 157);
+  EXPECT_EQ(best.row, 1);
+  EXPECT_EQ(best.col, -1);
+}
+
+TEST_P(Vp9DiamondSearchSadTest, AllCandidatesOutOfBoundsSkipsSad) {
+  MockMbFixture &fix = f();
+  for (int use_8_site : { 0, 1 }) {
+    if (use_8_site) {
+      vp9_init3smotion_compensation(&fix.cfg, MockSadState::kPreStride);
+    } else {
+      vp9_init_dsmotion_compensation(&fix.cfg, MockSadState::kPreStride);
+    }
+    fix.sad.sdx4df_calls = 0;
+    fix.sad.sdf_calls = 0;
+    fix.SetMvLimits(-3, 3, -3, 3);
+    // Start at sp = MAX_MVSEARCH_STEPS - 4 (step=8, 4, 2, 1): first two steps
+    // (step=8, 4) are completely out of [-3, 3]^2 bounds, while step=2, 1 hit
+    // in-bounds candidates and preserve exact num00 counts.
+    const MV center = { 0, 0 };
+    const MV ref = { 0, 0 };
+    MV best = { 0, 0 };
+    int num00 = -1;
+    const int sp = MAX_MVSEARCH_STEPS - 4;
+    EXPECT_EQ(RunDiamond(ref, 200, &best, sp, 64, &num00, center), 200);
+    EXPECT_EQ(best.row, 0);
+    EXPECT_EQ(best.col, 0);
+    EXPECT_EQ(num00, 4);
+    EXPECT_EQ(fix.sad.sdx4df_calls, use_8_site ? 4 : 2);
+    EXPECT_EQ(fix.sad.sdf_calls, 0);
+  }
+}
+
+TEST_P(Vp9DiamondSearchSadTest, ZeroedSearchSiteConfigAndZeroSteps) {
   MockMbFixture &fix = f();
   search_site_config zero_cfg;
   std::memset(&zero_cfg, 0, sizeof(zero_cfg));
@@ -573,101 +697,132 @@ TEST_F(MotionVectorFullPelTest, ZeroedSearchSiteConfigAndZeroSteps) {
   MV best = { 0, 0 };
   int num00 = -1;
 
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &zero_cfg, &ref, 250, &best, 0, 64,
-                                     &num00, &fix.fns, &center),
-            250);
+  EXPECT_EQ(RunDiamond(&zero_cfg, ref, 250, &best, 0, 64, &num00, center), 250);
   EXPECT_EQ(best.row, 3);
   EXPECT_EQ(best.col, -5);
   EXPECT_EQ(num00, 0);
   EXPECT_EQ(fix.sad.sdx4df_calls, 0);
 
-  // search_param == total_steps => tot_steps == 0 on initialized cfg.
   best = { 0, 0 };
   num00 = -1;
-  EXPECT_EQ(vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &ref, 123, &best,
-                                     fix.cfg.total_steps, 64, &num00, &fix.fns,
-                                     &center),
-            123);
+  EXPECT_EQ(
+      RunDiamond(ref, 123, &best, fix.cfg.total_steps, 64, &num00, center),
+      123);
   EXPECT_EQ(best.row, 3);
   EXPECT_EQ(best.col, -5);
   EXPECT_EQ(num00, 0);
   EXPECT_EQ(fix.sad.sdx4df_calls, 0);
 }
 
-TEST_F(MotionVectorFullPelTest, RandomizedDifferentialMatchesReference) {
+TEST_P(Vp9DiamondSearchSadTest, MvLimitsBoundaryAllInZero) {
+  MockMbFixture &fix = f();
+  const int sp = MAX_MVSEARCH_STEPS - 1;
+  const MV center = { 0, 0 };
+  const MV ref = { 0, 0 };
+  MV best = { 0, 0 };
+  int num00 = 0;
+  fix.SetMvLimits(0, 1, 0, 1);  // Only (0, 0), (1, 0), (0, 1) are in bounds.
+  fix.SetGridSad(-1, 0, 1);
+  fix.SetGridSad(0, -1, 1);
+  fix.SetGridSad(1, 0, 100);
+  fix.SetGridSad(0, 1, 80);
+  EXPECT_EQ(RunDiamond(ref, 200, &best, sp, 64, &num00, center), 138);
+  EXPECT_EQ(best.row, 0);
+  EXPECT_EQ(best.col, 1);
+  EXPECT_EQ(fix.sad.sdx4df_calls, 0);
+  EXPECT_EQ(fix.sad.sdf_calls, 2);
+}
+
+TEST_P(Vp9DiamondSearchSadTest, InclusiveMvLimitsBoundary) {
+  MockMbFixture &fix = f();
+  const int sp = MAX_MVSEARCH_STEPS - 1;
+  const MV center = { 0, 0 };
+  const MV ref = { 0, 0 };
+  fix.SetMvLimits(-1, 1, -1, 1);
+
+  for (int use_8_site : { 0, 1 }) {
+    if (use_8_site) {
+      vp9_init3smotion_compensation(&fix.cfg, MockSadState::kPreStride);
+    } else {
+      vp9_init_dsmotion_compensation(&fix.cfg, MockSadState::kPreStride);
+    }
+    fix.SetGridSad(-1, 0, 150);
+    fix.SetGridSad(1, 0, 120);
+    fix.SetGridSad(0, -1, 130);
+    fix.SetGridSad(0, 1, 120);
+    fix.SetGridSad(-1, -1, 90);
+    fix.SetGridSad(-1, 1, 80);
+    fix.SetGridSad(1, -1, 80);
+    fix.SetGridSad(1, 1, 110);
+
+    MV best = { 0, 0 };
+    int num00 = -1;
+    fix.sad.sdx4df_calls = 0;
+    fix.sad.sdf_calls = 0;
+    const int got_sad = RunDiamond(ref, 300, &best, sp, 64, &num00, center);
+
+    if (GetParam() == &vp9_diamond_search_sad_c) {
+      EXPECT_EQ(fix.sad.sdx4df_calls, 0);
+      EXPECT_EQ(fix.sad.sdf_calls, use_8_site ? 8 : 4);
+    }
+
+    MV c_ref = ref;
+    MV c_best = { 0, 0 };
+    int c_num00 = -1;
+    const int c_sad =
+        vp9_diamond_search_sad_c(&fix.x, &fix.cfg, &c_ref, 300, &c_best, sp, 64,
+                                 &c_num00, &fix.fns, &center);
+    EXPECT_EQ(got_sad, c_sad);
+    EXPECT_EQ(best.row, c_best.row);
+    EXPECT_EQ(best.col, c_best.col);
+    EXPECT_EQ(num00, c_num00);
+    EXPECT_EQ(best.row, use_8_site ? -1 : 1);
+    EXPECT_EQ(best.col, use_8_site ? 1 : 0);
+    EXPECT_EQ(num00, 0);
+  }
+}
+
+TEST_P(Vp9DiamondSearchSadTest, Num00DoesNotIncrementAfterMoveAndStall) {
+  MockMbFixture &fix = f();
+  const int sp = MAX_MVSEARCH_STEPS - 2;  // 2 steps: step 2 then step 1.
+  const MV center = { 0, 0 };
+  const MV ref = { 0, 0 };
+  MV best = { 0, 0 };
+  int num00 = -1;
+  // Move from (0, 0) to (-2, 0) on first step (SAD=100, cost=62 -> 162), then
+  // stall at (-2, 0) on step 1 (all neighbors > 162): num00 must stay 0.
+  fix.SetGridSad(-2, 0, 100);
+  EXPECT_EQ(RunDiamond(ref, 400, &best, sp, 64, &num00, center), 162);
+  EXPECT_EQ(best.row, -2);
+  EXPECT_EQ(best.col, 0);
+  EXPECT_EQ(num00, 0);
+}
+
+TEST_P(Vp9DiamondSearchSadTest, RandomizedDifferentialMatchesReference) {
   MockMbFixture &fix = f();
   uint64_t rng = 0x5eed1234u;
-  auto next_u32 = [&rng]() -> uint32_t {
-    rng = (rng * 1664525ULL + 1013904223ULL) & 0xffffffffULL;
-    return static_cast<uint32_t>(rng);
-  };
-  auto next_range = [&next_u32](int lo, int hi) -> int {
-    return lo +
-           static_cast<int>(next_u32() % static_cast<uint32_t>(hi - lo + 1));
-  };
-
   for (int trial = 0; trial < 300; ++trial) {
-    if ((trial & 1) == 0) {
-      vp9_init_dsmotion_compensation(&fix.cfg, MockSadState::kPreStride);
-    } else {
-      vp9_init3smotion_compensation(&fix.cfg, MockSadState::kPreStride);
-    }
-    for (int k = 0; k < 4; ++k) {
-      fix.x.nmvjointsadcost[k] = next_range(0, 700);
-    }
-    for (int i = -160; i <= 160; ++i) {
-      fix.x.nmvsadcost[0][i] = next_range(0, 600);
-      fix.x.nmvsadcost[1][i] = next_range(0, 600);
-    }
-    // Fill active [-128, 128] x [-128, 128] SAD region around origin.
-    for (int r = -128; r <= 128; ++r) {
-      for (int c = -128; c <= 128; ++c) {
-        fix.SetGridSad(r, c, static_cast<unsigned int>(next_range(0, 400)));
-      }
-    }
-    const MV center = { static_cast<int16_t>(next_range(-16, 16) * 8),
-                        static_cast<int16_t>(next_range(-16, 16) * 8) };
-    MV ref = { static_cast<int16_t>(next_range(-20, 20)),
-               static_cast<int16_t>(next_range(-20, 20)) };
-    const int sp = next_range(MAX_MVSEARCH_STEPS - 4, MAX_MVSEARCH_STEPS - 1);
-    const int sadpb = next_range(0, 256);
-    const uint32_t start_sad = static_cast<uint32_t>(next_range(0, 600));
-    if ((trial % 5) == 0) {
-      fix.SetMvLimits(ref.col - next_range(1, 6), ref.col + next_range(1, 6),
-                      ref.row - next_range(1, 6), ref.row + next_range(1, 6));
-    } else {
-      fix.SetMvLimits(-120, 120, -120, 120);
-    }
-
+    const RandomTrialParams params = SetupRandomTrial(&fix, &rng);
     MV got_best = { 0, 0 };
     MV exp_best = { 0, 0 };
-    MV ref_copy1 = ref;
-    MV ref_copy2 = ref;
+    MV ref_copy = params.ref;
     int got_num00 = -1;
     int exp_num00 = -1;
-    const int got_sad = vp9_diamond_search_sad_c(
-        &fix.x, &fix.cfg, &ref_copy1, start_sad, &got_best, sp, sadpb,
-        &got_num00, &fix.fns, &center);
+    const int got_sad =
+        RunDiamond(params.ref, params.start_sad, &got_best, params.sp,
+                   params.sadpb, &got_num00, params.center);
     const int exp_sad = ReferenceDiamondSearchSad(
-        &fix.x, &fix.cfg, &ref_copy2, start_sad, &exp_best, sp, sadpb,
-        &exp_num00, &fix.fns, &center);
+        &fix.x, &fix.cfg, &ref_copy, params.start_sad, &exp_best, params.sp,
+        params.sadpb, &exp_num00, &fix.fns, &params.center);
     ASSERT_EQ(got_sad, exp_sad) << "diamond trial=" << trial;
     ASSERT_EQ(got_best.row, exp_best.row) << "diamond trial=" << trial;
     ASSERT_EQ(got_best.col, exp_best.col) << "diamond trial=" << trial;
     ASSERT_EQ(got_num00, exp_num00) << "diamond trial=" << trial;
-
-    MV r_got = ref;
-    MV r_exp = ref;
-    const int search_range = next_range(1, 5);
-    const int r_got_sad = vp9_refining_search_sad(
-        &fix.x, &r_got, sadpb, search_range, &fix.fns, &center);
-    const int r_exp_sad = ReferenceRefiningSearchSad(
-        &fix.x, &r_exp, sadpb, search_range, &fix.fns, &center);
-    ASSERT_EQ(r_got_sad, r_exp_sad) << "refining trial=" << trial;
-    ASSERT_EQ(r_got.row, r_exp.row) << "refining trial=" << trial;
-    ASSERT_EQ(r_got.col, r_exp.col) << "refining trial=" << trial;
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(C, Vp9DiamondSearchSadTest,
+                         ::testing::Values(&vp9_diamond_search_sad_c));
 
 int g_mesh_sdf_calls = 0;
 bool g_check_mesh_bounds = false;

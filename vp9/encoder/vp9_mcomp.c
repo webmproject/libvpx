@@ -2134,9 +2134,6 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
   int best_site = -1;
   int last_site = -1;
 
-  int ref_row;
-  int ref_col;
-
   // search_param determines the length of the initial step and hence the number
   // of iterations.
   // 0 = initial step (MAX_FIRST_STEP) pel
@@ -2148,14 +2145,16 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
   const int tot_steps = cfg->total_steps - search_param;
 
   const MV fcenter_mv = { center_mv->row >> 3, center_mv->col >> 3 };
-  ref_row = ref_mv->row;
-  ref_col = ref_mv->col;
+  const int row_min = x->mv_limits.row_min;
+  const int row_max = x->mv_limits.row_max;
+  const int col_min = x->mv_limits.col_min;
+  const int col_max = x->mv_limits.col_max;
+  int best_row = ref_mv->row;
+  int best_col = ref_mv->col;
   *num00 = 0;
-  best_mv->row = ref_row;
-  best_mv->col = ref_col;
 
   // Work out the start point for the search
-  in_what = xd->plane[0].pre[0].buf + ref_row * in_what_stride + ref_col;
+  in_what = xd->plane[0].pre[0].buf + best_row * in_what_stride + best_col;
   best_address = in_what;
 
 #ifndef NDEBUG
@@ -2177,27 +2176,28 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
   i = 0;
 
   for (step = 0; step < tot_steps; step++) {
-    int all_in = 1, t;
+    int t;
+    const int r0 = ss_mv[i].row;
+    const int r1 = ss_mv[i + 1].row;
+    const int c2 = ss_mv[i + 2].col;
+    const int c3 = ss_mv[i + 3].col;
 
     // All_in is true if every one of the points we are checking are within
     // the bounds of the image.
-    all_in &= ((best_mv->row + ss_mv[i].row) > x->mv_limits.row_min);
-    all_in &= ((best_mv->row + ss_mv[i + 1].row) < x->mv_limits.row_max);
-    all_in &= ((best_mv->col + ss_mv[i + 2].col) > x->mv_limits.col_min);
-    all_in &= ((best_mv->col + ss_mv[i + 3].col) < x->mv_limits.col_max);
+    const int all_in = (best_row + r0 > row_min) & (best_row + r1 < row_max) &
+                       (best_col + c2 > col_min) & (best_col + c3 < col_max);
 
     // If all the pixels are within the bounds we don't check whether the
     // search point is valid in this loop,  otherwise we check each point
     // for validity..
     if (all_in) {
       unsigned int sad_array[4];
-      const int dr = best_mv->row - fcenter_mv.row;
-      const int dc = best_mv->col - fcenter_mv.col;
+      const int dr = best_row - fcenter_mv.row;
+      const int dc = best_col - fcenter_mv.col;
       int min_comps[2];
 
-      min_comps[0] = min_diamond_comp_cost(
-          dr, dc, ss_mv[i].row, ss_mv[i + 1].row, ss_mv[i + 2].col,
-          ss_mv[i + 3].col, x->nmvsadcost, &min_comps[1]);
+      min_comps[0] = min_diamond_comp_cost(dr, dc, r0, r1, c2, c3,
+                                           x->nmvsadcost, &min_comps[1]);
 
       for (j = 0; j < cfg->searches_per_step; j += 4) {
         unsigned char const *block_offset[4];
@@ -2213,11 +2213,15 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
                          &bestsad, &best_site);
         i += 4;
       }
+    } else if (best_row + r0 < row_min && best_row + r1 > row_max &&
+               best_col + c2 < col_min && best_col + c3 > col_max) {
+      // Every site lies on one of the 4 extremes (see the asserts above), so
+      // all of them are out of bounds.
+      i += cfg->searches_per_step;
     } else {
       for (j = 0; j < cfg->searches_per_step; j++) {
         // Trap illegal vectors
-        const MV this_mv = { best_mv->row + ss_mv[i].row,
-                             best_mv->col + ss_mv[i].col };
+        const MV this_mv = { best_row + ss_mv[i].row, best_col + ss_mv[i].col };
 
         if (is_mv_in(&x->mv_limits, &this_mv)) {
           const uint8_t *const check_here = ss_os[i] + best_address;
@@ -2236,14 +2240,14 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
       }
     }
     if (best_site != last_site) {
-      best_mv->row += ss_mv[best_site].row;
-      best_mv->col += ss_mv[best_site].col;
+      best_row += ss_mv[best_site].row;
+      best_col += ss_mv[best_site].col;
       best_address += ss_os[best_site];
       last_site = best_site;
 #if defined(NEW_DIAMOND_SEARCH)
       while (1) {
-        const MV this_mv = { best_mv->row + ss_mv[best_site].row,
-                             best_mv->col + ss_mv[best_site].col };
+        const MV this_mv = { best_row + ss_mv[best_site].row,
+                             best_col + ss_mv[best_site].col };
         if (is_mv_in(&x->mv_limits, &this_mv)) {
           const uint8_t *const check_here = ss_os[best_site] + best_address;
           unsigned int thissad =
@@ -2252,8 +2256,8 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
             thissad += mvsad_err_cost(x, &this_mv, &fcenter_mv, sad_per_bit);
             if (thissad < bestsad) {
               bestsad = thissad;
-              best_mv->row += ss_mv[best_site].row;
-              best_mv->col += ss_mv[best_site].col;
+              best_row += ss_mv[best_site].row;
+              best_col += ss_mv[best_site].col;
               best_address += ss_os[best_site];
               continue;
             }
@@ -2266,6 +2270,8 @@ int vp9_diamond_search_sad_c(const MACROBLOCK *x, const search_site_config *cfg,
       (*num00)++;
     }
   }
+  best_mv->row = (int16_t)best_row;
+  best_mv->col = (int16_t)best_col;
   return bestsad;
 }
 
