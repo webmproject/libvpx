@@ -879,22 +879,6 @@ unsigned int MockMeshVf(const uint8_t *src_ptr, int src_stride,
   return LookupMockSad(ref_ptr);
 }
 
-int StubDiamondSearchNoop(const MACROBLOCK *x, const search_site_config *cfg,
-                          MV *ref_mv, uint32_t start_mv_sad, MV *best_mv,
-                          int search_param, int sad_per_bit, int *num00,
-                          const vp9_sad_fn_ptr_t *sad_fn_ptr,
-                          const MV *center_mv) {
-  (void)x;
-  (void)cfg;
-  (void)search_param;
-  (void)sad_per_bit;
-  (void)sad_fn_ptr;
-  (void)center_mv;
-  *best_mv = *ref_mv;
-  *num00 = 1;
-  return static_cast<int>(start_mv_sad);
-}
-
 // Pre-CL exhaustive_mesh_search reference verifying bit-exact parity.
 int ReferenceExhaustiveMeshSearch(const MACROBLOCK *x, MV *ref_mv, MV *best_mv,
                                   int range, int step, int sad_per_bit,
@@ -984,7 +968,6 @@ class MeshSearchTest : public ::testing::Test {
     fixture_->x.mvcost = nullptr;
     fixture_->x.errorperbit = 0;
 
-    cpi_->diamond_search_sad = StubDiamondSearchNoop;
     cpi_->sf.mv.use_downsampled_sad = 0;
     vp9_init_dsmotion_compensation(&cpi_->ss_cfg, MockSadState::kPreStride);
 
@@ -1174,7 +1157,11 @@ TEST_F(MeshSearchTest, RandomizedDifferentialMatchesReference) {
   };
 
   for (int trial = 0; trial < 100; ++trial) {
-    for (int k = 0; k < 4; ++k) fix.x.nmvjointsadcost[k] = next_range(0, 700);
+    fix.x.nmvjointsadcost[0] = next_range(0, 700);
+    const int nonzero_joint = next_range(0, 700);
+    fix.x.nmvjointsadcost[1] = nonzero_joint;
+    fix.x.nmvjointsadcost[2] = nonzero_joint;
+    fix.x.nmvjointsadcost[3] = nonzero_joint;
     for (int i = -160; i <= 160; ++i) {
       fix.x.nmvsadcost[0][i] = next_range(0, 600);
       fix.x.nmvsadcost[1][i] = next_range(0, 600);

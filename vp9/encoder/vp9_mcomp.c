@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "./vp9_rtcd.h"
 #include "./vpx_config.h"
 #include "./vpx_dsp_rtcd.h"
 
@@ -2618,8 +2619,8 @@ static int full_pixel_diamond(const VP9_COMP *const cpi,
   }
 
   bestsme =
-      cpi->diamond_search_sad(x, &cpi->ss_cfg, mvp_full, start_mv_sad, &temp_mv,
-                              step_param, sadpb, &n, &sad_fn_ptr, ref_mv);
+      vp9_diamond_search_sad(x, &cpi->ss_cfg, mvp_full, start_mv_sad, &temp_mv,
+                             step_param, sadpb, &n, &sad_fn_ptr, ref_mv);
   if (bestsme < INT_MAX)
     bestsme = vp9_get_mvpred_var(x, &temp_mv, ref_mv, fn_ptr, 1);
   *dst_mv = temp_mv;
@@ -2634,9 +2635,9 @@ static int full_pixel_diamond(const VP9_COMP *const cpi,
     if (num00) {
       num00--;
     } else {
-      thissme = cpi->diamond_search_sad(x, &cpi->ss_cfg, mvp_full, start_mv_sad,
-                                        &temp_mv, step_param + n, sadpb, &num00,
-                                        &sad_fn_ptr, ref_mv);
+      thissme = vp9_diamond_search_sad(x, &cpi->ss_cfg, mvp_full, start_mv_sad,
+                                       &temp_mv, step_param + n, sadpb, &num00,
+                                       &sad_fn_ptr, ref_mv);
       if (thissme < INT_MAX)
         thissme = vp9_get_mvpred_var(x, &temp_mv, ref_mv, fn_ptr, 1);
 
