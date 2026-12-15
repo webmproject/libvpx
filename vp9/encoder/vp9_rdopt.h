@@ -21,9 +21,13 @@ extern "C" {
 #endif
 
 struct TileInfo;
+struct ThreadData;
 struct VP9_COMP;
 struct macroblock;
 struct RD_COST;
+
+void vp9_ensure_film_recon_buf(struct VP9_COMP *cpi, struct ThreadData *td);
+void vp9_free_film_recon_buf(struct ThreadData *td);
 
 void vp9_rd_pick_intra_mode_sb(struct VP9_COMP *cpi, struct macroblock *x,
                                struct RD_COST *rd_cost, BLOCK_SIZE bsize,

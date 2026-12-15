@@ -391,6 +391,7 @@ typedef struct ThreadData {
   PICK_MODE_CONTEXT *leaf_tree;
   PC_TREE *pc_tree;
   PC_TREE *pc_root;
+  void *film_recon_buf;
 } ThreadData;
 
 struct EncWorkerData;

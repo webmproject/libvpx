@@ -212,6 +212,10 @@ struct macroblock {
   DECLARE_ALIGNED(16, uint8_t, est_pred[64 * 64]);
 
   struct scale_factors *me_sf;
+
+  // Non-owning pointer to ThreadData::film_recon_buf when
+  // cpi->oxcf.content == VP9E_CONTENT_FILM (NULL otherwise).
+  void *film_recon_buf;
 };
 
 #ifdef __cplusplus

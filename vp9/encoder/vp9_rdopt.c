@@ -10,6 +10,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <string.h>
 
 #include "./vp9_rtcd.h"
 #include "./vpx_dsp_rtcd.h"
@@ -710,9 +711,10 @@ static void dist_block(const VP9_COMP *cpi, MACROBLOCK *x, int plane,
     if (out_recon) {
       const int out_recon_idx = 4 * (blk_row * out_recon->stride + blk_col);
       out_recon_ptr = &out_recon->buf[out_recon_idx];
-      copy_block_visible(xd, pd, dst, dst_stride, out_recon_ptr,
-                         out_recon->stride, blk_row, blk_col, plane_bsize,
-                         tx_bsize);
+      if (!eob)
+        copy_block_visible(xd, pd, dst, dst_stride, out_recon_ptr,
+                           out_recon->stride, blk_row, blk_col, plane_bsize,
+                           tx_bsize);
     }
 
     if (eob) {
@@ -1030,6 +1032,77 @@ static void choose_largest_tx_size(VP9_COMP *cpi, MACROBLOCK *x, int *rate,
                    mi->tx_size, cpi->sf.use_fast_coef_costing, recon);
 }
 
+#define FILM_RECON_SLICE_STRIDE 64
+#define FILM_RECON_SLICE_SIZE \
+  (FILM_RECON_SLICE_STRIDE * FILM_RECON_SLICE_STRIDE)
+#define FILM_RECON_SLICES (1 + TX_SIZES)
+
+#if CONFIG_VP9_HIGHBITDEPTH
+typedef uint16_t film_recon_slot_t;
+#else
+typedef uint8_t film_recon_slot_t;
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+
+static INLINE uint8_t *film_recon_slice_raw(const MACROBLOCK *x, int slice) {
+  return (uint8_t *)((film_recon_slot_t *)x->film_recon_buf +
+                     (size_t)slice * FILM_RECON_SLICE_SIZE);
+}
+
+static INLINE uint8_t *film_recon_slice(const MACROBLOCK *x,
+                                        const MACROBLOCKD *xd, int tx_size) {
+  uint8_t *const raw = film_recon_slice_raw(x, 1 + tx_size);
+  assert(x->film_recon_buf != NULL);
+#if CONFIG_VP9_HIGHBITDEPTH
+  return (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH)
+             ? CONVERT_TO_BYTEPTR((uint16_t *)raw)
+             : raw;
+#else
+  (void)xd;
+  return raw;
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+}
+
+static INLINE void film_copy_recon(const MACROBLOCK *x, const MACROBLOCKD *xd,
+                                   BLOCK_SIZE bs, TX_SIZE tx_size,
+                                   struct buf_2d *recon) {
+  const int bw = 4 << b_width_log2_lookup[bs];
+  const int bh = 4 << b_height_log2_lookup[bs];
+  const uint8_t *const slice = film_recon_slice(x, xd, tx_size);
+#if CONFIG_VP9_HIGHBITDEPTH
+  const int is_hbd = (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) != 0;
+  const size_t elem_size = is_hbd ? sizeof(uint16_t) : 1;
+  uint8_t *const dst =
+      is_hbd ? (uint8_t *)CONVERT_TO_SHORTPTR(recon->buf) : recon->buf;
+  const uint8_t *const src =
+      is_hbd ? (const uint8_t *)CONVERT_TO_SHORTPTR(slice) : slice;
+#else
+  const size_t elem_size = 1;
+  uint8_t *const dst = recon->buf;
+  const uint8_t *const src = slice;
+#endif
+  const size_t row_bytes = (size_t)bw * elem_size;
+  const size_t stride_bytes = (size_t)recon->stride * elem_size;
+  if (bw == recon->stride) {
+    memcpy(dst, src, (size_t)bh * stride_bytes);
+  } else {
+    int row;
+    for (row = 0; row < bh; ++row) {
+      memcpy(dst + row * stride_bytes, src + row * stride_bytes, row_bytes);
+    }
+  }
+}
+
+static INLINE void save_tx_result(int cur_r0, int cur_r1, int64_t cur_d,
+                                  int cur_s, int64_t cur_sse,
+                                  int use_select_rate, int *best_r,
+                                  int64_t *best_d, int *best_s,
+                                  int64_t *best_sse) {
+  *best_d = cur_d;
+  *best_r = use_select_rate ? cur_r1 : cur_r0;
+  *best_s = cur_s;
+  *best_sse = cur_sse;
+}
+
 static void choose_tx_size_from_rd(VP9_COMP *cpi, MACROBLOCK *x, int *rate,
                                    int64_t *distortion, int *skip,
                                    int64_t *psse, int64_t ref_best_rd,
@@ -1039,38 +1112,28 @@ static void choose_tx_size_from_rd(VP9_COMP *cpi, MACROBLOCK *x, int *rate,
   MACROBLOCKD *const xd = &x->e_mbd;
   MODE_INFO *const mi = xd->mi[0];
   vpx_prob skip_prob = vp9_get_skip_prob(cm, xd);
-  int r[TX_SIZES][2], s[TX_SIZES];
-  int64_t d[TX_SIZES], sse[TX_SIZES];
-  int64_t rd[TX_SIZES][2] = { { INT64_MAX, INT64_MAX },
-                              { INT64_MAX, INT64_MAX },
-                              { INT64_MAX, INT64_MAX },
-                              { INT64_MAX, INT64_MAX } };
+  int best_r = 0;
+  int best_s = 0;
+  int64_t best_d = 0;
+  int64_t best_sse = 0;
+  int64_t prev_rd1 = INT64_MAX;
   int n;
   int s0, s1;
   int64_t best_rd = ref_best_rd;
-  TX_SIZE best_tx = max_tx_size;
+  TX_SIZE best_tx;
   int start_tx, end_tx;
   const int tx_size_ctx = get_tx_size_context(xd);
-#if CONFIG_VP9_HIGHBITDEPTH
-  DECLARE_ALIGNED(16, uint16_t, recon_buf16[TX_SIZES][64 * 64]);
-  uint8_t *recon_buf[TX_SIZES];
-  for (n = 0; n < TX_SIZES; ++n) {
-    if (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) {
-      recon_buf[n] = CONVERT_TO_BYTEPTR(recon_buf16[n]);
-    } else {
-      recon_buf[n] = (uint8_t *)recon_buf16[n];
-    }
-  }
-#else
-  DECLARE_ALIGNED(16, uint8_t, recon_buf[TX_SIZES][64 * 64]);
-#endif  // CONFIG_VP9_HIGHBITDEPTH
+  const int use_select_rate = (cm->tx_mode == TX_MODE_SELECT);
+  int write_recon_directly;
+  // Write directly to recon when only one tx size is tested; otherwise evaluate
+  // candidate tx sizes in ThreadData::film_recon_buf and copy only best_tx.
 
   VPX_ASSUME(max_tx_size < TX_SIZES);
   assert(skip_prob > 0);
   s0 = vp9_cost_bit(skip_prob, 0);
   s1 = vp9_cost_bit(skip_prob, 1);
 
-  if (cm->tx_mode == TX_MODE_SELECT) {
+  if (use_select_rate) {
     start_tx = max_tx_size;
     end_tx = VPXMAX(start_tx - cpi->sf.tx_size_search_depth, 0);
     if (bs > BLOCK_32X32) end_tx = VPXMIN(end_tx + 1, start_tx);
@@ -1080,72 +1143,69 @@ static void choose_tx_size_from_rd(VP9_COMP *cpi, MACROBLOCK *x, int *rate,
     start_tx = chosen_tx_size;
     end_tx = chosen_tx_size;
   }
-
+  best_tx = (TX_SIZE)start_tx;
+  write_recon_directly = !recon || (start_tx == end_tx);
   for (n = start_tx; n >= end_tx; n--) {
     const int r_tx_size = cpi->tx_size_cost[max_tx_size - 1][tx_size_ctx][n];
+    int cur_r0, cur_r1, cur_s;
+    int64_t cur_d, cur_sse, cur_rd1;
     if (recon) {
       struct buf_2d this_recon;
-      this_recon.buf = recon_buf[n];
+      this_recon.buf =
+          write_recon_directly ? recon->buf : film_recon_slice(x, xd, n);
       this_recon.stride = recon->stride;
-      txfm_rd_in_plane(cpi, x, &r[n][0], &d[n], &s[n], &sse[n], best_rd, 0, bs,
-                       n, cpi->sf.use_fast_coef_costing, &this_recon);
+      txfm_rd_in_plane(cpi, x, &cur_r0, &cur_d, &cur_s, &cur_sse, best_rd, 0,
+                       bs, n, cpi->sf.use_fast_coef_costing, &this_recon);
     } else {
-      txfm_rd_in_plane(cpi, x, &r[n][0], &d[n], &s[n], &sse[n], best_rd, 0, bs,
-                       n, cpi->sf.use_fast_coef_costing, 0);
+      txfm_rd_in_plane(cpi, x, &cur_r0, &cur_d, &cur_s, &cur_sse, best_rd, 0,
+                       bs, n, cpi->sf.use_fast_coef_costing, 0);
     }
-    r[n][1] = r[n][0];
-    if (r[n][0] < INT_MAX) {
-      r[n][1] += r_tx_size;
+    cur_r1 = cur_r0;
+    if (cur_r0 < INT_MAX) {
+      cur_r1 += r_tx_size;
     }
-    if (d[n] == INT64_MAX || r[n][0] == INT_MAX) {
-      rd[n][0] = rd[n][1] = INT64_MAX;
-    } else if (s[n]) {
+    if (cur_d == INT64_MAX || cur_r0 == INT_MAX) {
+      cur_rd1 = INT64_MAX;
+    } else if (cur_s) {
       if (is_inter_block(mi)) {
-        rd[n][0] = rd[n][1] = RDCOST(x->rdmult, x->rddiv, s1, sse[n]);
-        r[n][1] -= r_tx_size;
+        cur_rd1 = RDCOST(x->rdmult, x->rddiv, s1, cur_sse);
+        cur_r1 -= r_tx_size;
       } else {
-        rd[n][0] = RDCOST(x->rdmult, x->rddiv, s1, sse[n]);
-        rd[n][1] = RDCOST(x->rdmult, x->rddiv, s1 + r_tx_size, sse[n]);
+        cur_rd1 = RDCOST(x->rdmult, x->rddiv, s1 + r_tx_size, cur_sse);
       }
     } else {
-      rd[n][0] = RDCOST(x->rdmult, x->rddiv, r[n][0] + s0, d[n]);
-      rd[n][1] = RDCOST(x->rdmult, x->rddiv, r[n][1] + s0, d[n]);
+      cur_rd1 = RDCOST(x->rdmult, x->rddiv, cur_r1 + s0, cur_d);
     }
+    if (n == start_tx)
+      save_tx_result(cur_r0, cur_r1, cur_d, cur_s, cur_sse, use_select_rate,
+                     &best_r, &best_d, &best_s, &best_sse);
 
-    if (is_inter_block(mi) && !xd->lossless && !s[n] && sse[n] != INT64_MAX) {
-      rd[n][0] = VPXMIN(rd[n][0], RDCOST(x->rdmult, x->rddiv, s1, sse[n]));
-      rd[n][1] = VPXMIN(rd[n][1], RDCOST(x->rdmult, x->rddiv, s1, sse[n]));
+    if (is_inter_block(mi) && !xd->lossless && !cur_s && cur_sse != INT64_MAX) {
+      cur_rd1 = VPXMIN(cur_rd1, RDCOST(x->rdmult, x->rddiv, s1, cur_sse));
     }
 
     // Early termination in transform size search.
     if (cpi->sf.tx_size_search_breakout &&
-        (rd[n][1] == INT64_MAX ||
-         (n < (int)max_tx_size && rd[n][1] > rd[n + 1][1]) || s[n] == 1))
+        (cur_rd1 == INT64_MAX || (n < (int)max_tx_size && cur_rd1 > prev_rd1) ||
+         cur_s == 1))
       break;
 
-    if (rd[n][1] < best_rd) {
+    prev_rd1 = cur_rd1;
+    if (cur_rd1 < best_rd) {
       best_tx = n;
-      best_rd = rd[n][1];
+      best_rd = cur_rd1;
+      save_tx_result(cur_r0, cur_r1, cur_d, cur_s, cur_sse, use_select_rate,
+                     &best_r, &best_d, &best_s, &best_sse);
     }
   }
   mi->tx_size = best_tx;
 
-  *distortion = d[mi->tx_size];
-  *rate = r[mi->tx_size][cm->tx_mode == TX_MODE_SELECT];
-  *skip = s[mi->tx_size];
-  *psse = sse[mi->tx_size];
-  if (recon) {
-#if CONFIG_VP9_HIGHBITDEPTH
-    if (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) {
-      memcpy(CONVERT_TO_SHORTPTR(recon->buf),
-             CONVERT_TO_SHORTPTR(recon_buf[mi->tx_size]),
-             64 * 64 * sizeof(uint16_t));
-    } else {
-#endif
-      memcpy(recon->buf, recon_buf[mi->tx_size], 64 * 64);
-#if CONFIG_VP9_HIGHBITDEPTH
-    }
-#endif
+  *distortion = best_d;
+  *rate = best_r;
+  *skip = best_s;
+  *psse = best_sse;
+  if (recon && !write_recon_directly) {
+    film_copy_recon(x, xd, bs, mi->tx_size, recon);
   }
 }
 
@@ -3401,12 +3461,11 @@ void vp9_rd_pick_intra_mode_sb(VP9_COMP *cpi, MACROBLOCK *x, RD_COST *rd_cost,
 #define VAR_MULT 250
 static unsigned int max_var_adjust[VP9E_CONTENT_INVALID] = { 16, 16, 250 };
 
-static void rd_variance_adjustment(VP9_COMP *cpi, MACROBLOCK *x,
-                                   BLOCK_SIZE bsize, int64_t *this_rd,
-                                   struct buf_2d *recon,
-                                   MV_REFERENCE_FRAME ref_frame,
-                                   MV_REFERENCE_FRAME second_ref_frame,
-                                   PREDICTION_MODE this_mode) {
+static void rd_variance_adjustment(
+    VP9_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize, int64_t *this_rd,
+    struct buf_2d *recon, MV_REFERENCE_FRAME ref_frame,
+    MV_REFERENCE_FRAME second_ref_frame, PREDICTION_MODE this_mode,
+    int *src_variance_ready, unsigned int *cached_src_variance) {
   MACROBLOCKD *const xd = &x->e_mbd;
   unsigned int rec_variance;
   unsigned int src_variance;
@@ -3424,20 +3483,32 @@ static void rd_variance_adjustment(VP9_COMP *cpi, MACROBLOCK *x,
 #if CONFIG_VP9_HIGHBITDEPTH
   if (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) {
     rec_variance = vp9_high_get_sby_variance(cpi, recon, bsize, xd->bd);
-    src_variance =
-        vp9_high_get_sby_variance(cpi, &x->plane[0].src, bsize, xd->bd);
+    if (!*src_variance_ready) {
+      *cached_src_variance =
+          vp9_high_get_sby_variance(cpi, &x->plane[0].src, bsize, xd->bd) /
+          (bw * bh);
+      *src_variance_ready = 1;
+    }
   } else {
     rec_variance = vp9_get_sby_variance(cpi, recon, bsize);
-    src_variance = vp9_get_sby_variance(cpi, &x->plane[0].src, bsize);
+    if (!*src_variance_ready) {
+      *cached_src_variance =
+          vp9_get_sby_variance(cpi, &x->plane[0].src, bsize) / (bw * bh);
+      *src_variance_ready = 1;
+    }
   }
 #else
   rec_variance = vp9_get_sby_variance(cpi, recon, bsize);
-  src_variance = vp9_get_sby_variance(cpi, &x->plane[0].src, bsize);
+  if (!*src_variance_ready) {
+    *cached_src_variance =
+        vp9_get_sby_variance(cpi, &x->plane[0].src, bsize) / (bw * bh);
+    *src_variance_ready = 1;
+  }
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 
   // Scale based on area in 8x8 blocks
   rec_variance /= (bw * bh);
-  src_variance /= (bw * bh);
+  src_variance = *cached_src_variance;
 
   if (content_type == VP9E_CONTENT_FILM) {
     if (cpi->oxcf.pass == 2) {
@@ -3566,6 +3637,60 @@ static void init_frame_mv(int_mv frame_mv[MB_MODE_COUNT][MAX_REF_FRAMES]) {
   }
 }
 
+static INLINE void zero_film_recon_region(const MACROBLOCK *x,
+                                          const MACROBLOCKD *xd,
+                                          BLOCK_SIZE bs) {
+  const int bw = 4 << b_width_log2_lookup[bs];
+  const int bh = 4 << b_height_log2_lookup[bs];
+#if CONFIG_VP9_HIGHBITDEPTH
+  const size_t elem_size =
+      (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) ? sizeof(uint16_t) : 1;
+#else
+  const size_t elem_size = 1;
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+  const size_t row_bytes = (size_t)bw * elem_size;
+  const size_t stride_bytes = (size_t)FILM_RECON_SLICE_STRIDE * elem_size;
+  int slice;
+#if !CONFIG_VP9_HIGHBITDEPTH
+  (void)xd;
+#endif
+  for (slice = 0; slice < FILM_RECON_SLICES; ++slice) {
+    uint8_t *const dst = film_recon_slice_raw(x, slice);
+    if (bw == FILM_RECON_SLICE_STRIDE) {
+      memset(dst, 0, (size_t)bh * row_bytes);
+    } else {
+      int row;
+      for (row = 0; row < bh; ++row) {
+        memset(dst + (size_t)row * stride_bytes, 0, row_bytes);
+      }
+    }
+  }
+}
+
+static INLINE struct buf_2d *init_film_inter_recon(const VP9_COMP *cpi,
+                                                   const MACROBLOCK *x,
+                                                   BLOCK_SIZE bs,
+                                                   struct buf_2d *recon_buf) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  if (cpi->oxcf.content != VP9E_CONTENT_FILM) return NULL;
+  assert(x->film_recon_buf != NULL);
+  if (xd->mb_to_right_edge < 0 || xd->mb_to_bottom_edge < 0) {
+    zero_film_recon_region(x, xd, bs);
+  }
+#if CONFIG_VP9_HIGHBITDEPTH
+  {
+    uint16_t *const recon16 = (uint16_t *)x->film_recon_buf;
+    recon_buf->buf = xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH
+                         ? CONVERT_TO_BYTEPTR(recon16)
+                         : (uint8_t *)recon16;
+  }
+#else
+  recon_buf->buf = (uint8_t *)x->film_recon_buf;
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+  recon_buf->stride = FILM_RECON_SLICE_STRIDE;
+  return recon_buf;
+}
+
 void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
                                MACROBLOCK *x, int mi_row, int mi_col,
                                RD_COST *rd_cost, BLOCK_SIZE bsize,
@@ -3625,17 +3750,14 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
 
   struct buf_2d *recon;
   struct buf_2d recon_buf;
-#if CONFIG_VP9_HIGHBITDEPTH
-  DECLARE_ALIGNED(16, uint16_t, recon16[64 * 64]);
-  recon_buf.buf = xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH
-                      ? CONVERT_TO_BYTEPTR(recon16)
-                      : (uint8_t *)recon16;
-#else
-  DECLARE_ALIGNED(16, uint8_t, recon8[64 * 64]);
-  recon_buf.buf = recon8;
-#endif  // CONFIG_VP9_HIGHBITDEPTH
-  recon_buf.stride = 64;
-  recon = cpi->oxcf.content == VP9E_CONTENT_FILM ? &recon_buf : 0;
+  int sub_block_energy_ready = 0;
+  int min_energy = 0;
+  int max_energy = 0;
+  int rd_src_variance_ready = 0;
+  unsigned int rd_src_variance = 0;
+  // Film recon buffers live on ThreadData; returns NULL unless
+  // VP9E_CONTENT_FILM.
+  recon = init_film_inter_recon(cpi, x, bsize, &recon_buf);
   VPX_ASSUME(bsize < BLOCK_SIZES && segment_id < MAX_SEGMENTS);
   rd_threshes = rd_opt->threshes[segment_id][bsize];
   rd_thresh_freq_fact = tile_data->thresh_freq_fact[bsize];
@@ -4081,9 +4203,11 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
       // used in rd_variance_adjustment() below.
       if (cpi->oxcf.content == VP9E_CONTENT_FILM) {
         if (bsize >= BLOCK_16X16) {
-          int min_energy, max_energy;
-          vp9_get_sub_block_energy(cpi, x, mi_row, mi_col, bsize, &min_energy,
-                                   &max_energy);
+          if (!sub_block_energy_ready) {
+            vp9_get_sub_block_energy(cpi, x, mi_row, mi_col, bsize, &min_energy,
+                                     &max_energy);
+            sub_block_energy_ready = 1;
+          }
           if (max_energy > min_energy) {
             if (ref_frame == INTRA_FRAME) {
               if (this_mode == DC_PRED)
@@ -4099,7 +4223,8 @@ void vp9_rd_pick_inter_mode_sb(VP9_COMP *cpi, TileDataEnc *tile_data,
       // Apply an adjustment to the rd value based on the similarity of the
       // source variance and reconstructed variance.
       rd_variance_adjustment(cpi, x, bsize, &this_rd, recon, ref_frame,
-                             second_ref_frame, this_mode);
+                             second_ref_frame, this_mode,
+                             &rd_src_variance_ready, &rd_src_variance);
     }
 
     if (ref_frame == INTRA_FRAME) {
@@ -5071,3 +5196,30 @@ void vp9_rd_pick_inter_mode_sub8x8(VP9_COMP *cpi, TileDataEnc *tile_data,
                        0);
 }
 #endif  // !CONFIG_REALTIME_ONLY
+
+void vp9_ensure_film_recon_buf(VP9_COMP *cpi, ThreadData *td) {
+#if !CONFIG_REALTIME_ONLY
+  if (cpi->oxcf.content == VP9E_CONTENT_FILM) {
+    if (td->film_recon_buf == NULL) {
+      const size_t size = (size_t)FILM_RECON_SLICES * FILM_RECON_SLICE_SIZE *
+                          sizeof(film_recon_slot_t);
+      CHECK_MEM_ERROR(&cpi->common.error, td->film_recon_buf,
+                      vpx_memalign(16, size));
+      memset(td->film_recon_buf, 0, size);
+    }
+    td->mb.film_recon_buf = td->film_recon_buf;
+  } else {
+    td->mb.film_recon_buf = NULL;
+  }
+#else
+  (void)cpi;
+  td->mb.film_recon_buf = NULL;
+#endif  // !CONFIG_REALTIME_ONLY
+}
+
+void vp9_free_film_recon_buf(ThreadData *td) {
+  if (td == NULL) return;
+  vpx_free(td->film_recon_buf);
+  td->film_recon_buf = NULL;
+  td->mb.film_recon_buf = NULL;
+}

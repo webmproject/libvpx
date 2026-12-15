@@ -5528,6 +5528,7 @@ static void encode_tiles(VP9_COMP *cpi) {
   int tile_col, tile_row;
 
   vp9_init_tile_data(cpi);
+  vp9_ensure_film_recon_buf(cpi, &cpi->td);
 
   for (tile_row = 0; tile_row < tile_rows; ++tile_row)
     for (tile_col = 0; tile_col < tile_cols; ++tile_col)
