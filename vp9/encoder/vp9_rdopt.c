@@ -366,7 +366,7 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
   const int16_t *band_count;
   int eob;
   const tran_low_t *qcoeff;
-  unsigned int (*token_costs)[2][COEFF_CONTEXTS][ENTROPY_TOKENS];
+  uint16_t (*token_costs)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
   uint8_t token_cache[32 * 32];
   int cost;
 #if CONFIG_VP9_HIGHBITDEPTH
@@ -436,7 +436,7 @@ static int cost_coeffs(MACROBLOCK *x, int plane, int block, TX_SIZE tx_size,
       // dc token
       int v = qcoeff[0];
       int16_t tok;
-      unsigned int (*tok_cost_ptr)[COEFF_CONTEXTS][ENTROPY_TOKENS];
+      uint16_t (*tok_cost_ptr)[COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
       cost = vp9_get_token_cost(v, &tok, cat6_high_cost);
       ASSUME_VALID_TOKEN(tok);
       cost += (*token_costs)[0][pt][tok];

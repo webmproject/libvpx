@@ -105,7 +105,7 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
 #else
   const uint16_t *cat6_high_cost = vp9_get_high_cost_table(8);
 #endif
-  unsigned int (*token_costs)[2][COEFF_CONTEXTS][ENTROPY_TOKENS];
+  uint16_t (*token_costs)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
   int64_t eob_cost0, eob_cost1;
   int64_t accu_rate = 0;
   // Initialized to the worst possible error for the largest transform size.
@@ -163,7 +163,7 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
     const int band_cur = band_translate[i];
     const int token_tree_sel_cur = (x_prev == 0);
     int x, ctx_cur;
-    unsigned int (*token_costs_cur)[2][COEFF_CONTEXTS][ENTROPY_TOKENS];
+    uint16_t (*token_costs_cur)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
     ASSUME_VALID_SCAN_VALUE(rc);
     VPX_ASSUME(band_cur < COEF_BANDS);
     x = qcoeff[rc];
@@ -254,7 +254,8 @@ VPX_NOINLINE int vp9_optimize_b_nonzero(MACROBLOCK *mb, int plane, int block,
           const int n0 = nb[2 * (i + 1)];
           const int n1 = nb[2 * (i + 1) + 1];
           int e0, e1, ctx_next0, ctx_next1;
-          unsigned int (*token_costs_next)[2][COEFF_CONTEXTS][ENTROPY_TOKENS];
+          uint16_t (
+              *token_costs_next)[2][COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
           VPX_ASSUME(band_next < COEF_BANDS);
           token_costs_next = token_costs + band_next;
           ASSUME_VALID_TOKEN(token_next);

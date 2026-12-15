@@ -38,9 +38,13 @@ struct macroblock_plane {
 };
 
 /* The [2] dimension is for whether we skip the EOB node (i.e. if previous
- * coefficient in this block was zero) or not. */
-typedef unsigned int vp9_coeff_cost[PLANE_TYPES][REF_TYPES][COEF_BANDS][2]
-                                   [COEFF_CONTEXTS][ENTROPY_TOKENS];
+ * coefficient in this block was zero) or not.
+ * Maximum path cost in vp9_coef_tree (depth <= 7) is 7 * 4096 = 28672, which
+ * fits in uint16_t; padding tokens to 16 keeps a 32-byte row stride while
+ * shrinking token_costs[TX_SIZES] from 55,296 to 36,864 bytes. */
+#define VP9_TOKEN_COST_STRIDE 16
+typedef uint16_t vp9_coeff_cost[PLANE_TYPES][REF_TYPES][COEF_BANDS][2]
+                               [COEFF_CONTEXTS][VP9_TOKEN_COST_STRIDE];
 
 typedef struct {
   int_mv ref_mvs[MAX_REF_FRAMES][MAX_MV_REF_CANDIDATES];
