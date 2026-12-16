@@ -356,6 +356,21 @@ static INLINE void ref_cnt_fb(RefCntBuffer *bufs, int *idx, int new_idx) {
   bufs[new_idx].ref_count++;
 }
 
+static INLINE void release_fb(RefCntBuffer *const frame_buf,
+                              BufferPool *const pool) {
+  // Check both released (prevents duplicate releases) and
+  // raw_frame_buffer.data (skips zero-initialized, never-allocated decoder
+  // slots and encoder BufferPools where release_fb_cb is NULL).
+  if (!frame_buf->released && frame_buf->raw_frame_buffer.data != NULL) {
+    assert(pool->release_fb_cb != NULL);
+    pool->release_fb_cb(pool->cb_priv, &frame_buf->raw_frame_buffer);
+    frame_buf->raw_frame_buffer.data = NULL;
+    frame_buf->raw_frame_buffer.size = 0;
+    frame_buf->raw_frame_buffer.priv = NULL;
+    frame_buf->released = 1;
+  }
+}
+
 static INLINE int mi_cols_aligned_to_sb(int n_mis) {
   return ALIGN_POWER_OF_TWO(n_mis, MI_BLOCK_SIZE_LOG2);
 }

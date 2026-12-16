@@ -201,6 +201,7 @@ VP9Decoder *vp9_decoder_create(BufferPool *const pool) {
   // Initialize the references to not point to any frame buffers.
   memset(&cm->ref_frame_map, -1, sizeof(cm->ref_frame_map));
   memset(&cm->next_ref_frame_map, -1, sizeof(cm->next_ref_frame_map));
+  cm->cur_show_frame_fb_idx = INVALID_IDX;
 
   init_frame_indexes(cm);
   pbi->ready_for_new_data = 1;
@@ -276,7 +277,13 @@ vpx_codec_err_t vp9_copy_reference_dec(VP9Decoder *pbi,
    * later commit that adds VP9-specific controls for this functionality.
    */
   if (ref_frame_flag == VP9_LAST_FLAG) {
-    const YV12_BUFFER_CONFIG *const cfg = get_ref_frame(cm, 0);
+    const int idx = cm->ref_frame_map[0];
+    const YV12_BUFFER_CONFIG *const cfg =
+        (idx >= 0 && idx < FRAME_BUFFERS &&
+         !cm->buffer_pool->frame_bufs[idx].released &&
+         cm->buffer_pool->frame_bufs[idx].raw_frame_buffer.data != NULL)
+            ? &cm->buffer_pool->frame_bufs[idx].buf
+            : NULL;
     if (cfg == NULL) {
       vpx_internal_error(&cm->error, VPX_CODEC_ERROR,
                          "No 'last' reference frame");
@@ -320,7 +327,9 @@ vpx_codec_err_t vp9_set_reference_dec(VP9_COMMON *cm,
     return cm->error.error_code;
   }
 
-  if (idx < 0 || idx >= FRAME_BUFFERS) {
+  if (idx < 0 || idx >= FRAME_BUFFERS ||
+      cm->buffer_pool->frame_bufs[idx].released ||
+      cm->buffer_pool->frame_bufs[idx].raw_frame_buffer.data == NULL) {
     vpx_internal_error(&cm->error, VPX_CODEC_ERROR,
                        "Invalid reference frame map");
     return cm->error.error_code;
@@ -398,9 +407,9 @@ static void release_fb_on_decoder_exit(VP9Decoder *pbi) {
       // Current thread releases the holding of reference frame.
       decrease_ref_count(old_idx, frame_bufs, pool);
 
-      // Release the reference frame in reference map.
+      // Release the reference added to cm->new_fb_idx for next_ref_frame_map.
       if (mask & 1) {
-        decrease_ref_count(old_idx, frame_bufs, pool);
+        decrease_ref_count(cm->new_fb_idx, frame_bufs, pool);
       }
       ++ref_index;
     }
@@ -441,11 +450,8 @@ int vp9_receive_compressed_data(VP9Decoder *pbi, size_t size,
   pbi->ready_for_new_data = 0;
 
   // Check if the previous frame was a frame without any references to it.
-  if (cm->new_fb_idx >= 0 && frame_bufs[cm->new_fb_idx].ref_count == 0 &&
-      !frame_bufs[cm->new_fb_idx].released) {
-    pool->release_fb_cb(pool->cb_priv,
-                        &frame_bufs[cm->new_fb_idx].raw_frame_buffer);
-    frame_bufs[cm->new_fb_idx].released = 1;
+  if (cm->new_fb_idx >= 0 && frame_bufs[cm->new_fb_idx].ref_count == 0) {
+    release_fb(&frame_bufs[cm->new_fb_idx], pool);
   }
 
   // Find a free frame buffer. Return error if can not find any.
@@ -457,6 +463,9 @@ int vp9_receive_compressed_data(VP9Decoder *pbi, size_t size,
     vpx_internal_error(&cm->error, VPX_CODEC_MEM_ERROR,
                        "Unable to find free frame buffer");
     return cm->error.error_code;
+  }
+  if (cm->cur_show_frame_fb_idx == cm->new_fb_idx) {
+    cm->cur_show_frame_fb_idx = INVALID_IDX;
   }
 
   // Assign a MV array to the frame buffer.

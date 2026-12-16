@@ -171,14 +171,12 @@ static INLINE void decrease_ref_count(int idx, RefCntBuffer *const frame_bufs,
                                       BufferPool *const pool) {
   if (idx >= 0 && frame_bufs[idx].ref_count > 0) {
     --frame_bufs[idx].ref_count;
-    // A worker may only get a free framebuffer index when calling get_free_fb.
-    // But the private buffer is not set up until finish decoding header.
-    // So any error happens during decoding header, the frame_bufs will not
-    // have valid priv buffer.
-    if (!frame_bufs[idx].released && frame_bufs[idx].ref_count == 0 &&
-        frame_bufs[idx].raw_frame_buffer.priv) {
-      pool->release_fb_cb(pool->cb_priv, &frame_bufs[idx].raw_frame_buffer);
-      frame_bufs[idx].released = 1;
+    // A worker may acquire a free frame buffer index via get_free_fb() before
+    // header decoding allocates raw_frame_buffer, and external callbacks may
+    // leave raw_frame_buffer.priv NULL. release_fb() guards on !released and
+    // raw_frame_buffer.data != NULL.
+    if (frame_bufs[idx].ref_count == 0) {
+      release_fb(&frame_bufs[idx], pool);
     }
   }
 }

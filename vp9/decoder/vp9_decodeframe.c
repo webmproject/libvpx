@@ -2620,17 +2620,17 @@ static void read_bitdepth_colorspace_sampling(VP9_COMMON *cm,
 }
 
 static INLINE void flush_all_fb_on_key(VP9_COMMON *cm) {
-  if (cm->frame_type == KEY_FRAME && cm->current_video_frame > 0) {
+  // Do not gate on current_video_frame > 0: unshown keyframes or intra-only
+  // frames can populate ref_frame_map while current_video_frame is still 0,
+  // and release_fb() skips unallocated slots.
+  if (cm->frame_type == KEY_FRAME) {
     RefCntBuffer *const frame_bufs = cm->buffer_pool->frame_bufs;
     BufferPool *const pool = cm->buffer_pool;
     int i;
     for (i = 0; i < FRAME_BUFFERS; ++i) {
       if (i == cm->new_fb_idx) continue;
       frame_bufs[i].ref_count = 0;
-      if (!frame_bufs[i].released) {
-        pool->release_fb_cb(pool->cb_priv, &frame_bufs[i].raw_frame_buffer);
-        frame_bufs[i].released = 1;
-      }
+      release_fb(&frame_bufs[i], pool);
     }
   }
 }
@@ -2731,7 +2731,10 @@ static size_t read_uncompressed_header(VP9Decoder *pbi,
       pbi->refresh_frame_flags = vpx_rb_read_literal(rb, REF_FRAMES);
       setup_frame_size(cm, rb);
       if (pbi->need_resync) {
-        memset(&cm->ref_frame_map, -1, sizeof(cm->ref_frame_map));
+        for (i = 0; i < REF_FRAMES; ++i) {
+          decrease_ref_count(cm->ref_frame_map[i], frame_bufs, pool);
+          cm->ref_frame_map[i] = INVALID_IDX;
+        }
         pbi->need_resync = 0;
       }
     } else if (pbi->need_resync != 1) { /* Skip if need resync */

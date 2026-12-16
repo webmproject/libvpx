@@ -8,8 +8,14 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "./vpx_config.h"
 #include "test/codec_factory.h"
@@ -21,6 +27,10 @@
 #if CONFIG_WEBM_IO
 #include "test/webm_video_source.h"
 #endif
+#include "vpx/vp8dx.h"
+#include "vpx/vpx_decoder.h"
+#include "vpx/vpx_frame_buffer.h"
+#include "vpx/vpx_image.h"
 
 namespace {
 
@@ -509,6 +519,237 @@ TEST_F(ExternalFrameBufferNonRefTest, ReleaseNonRefFrameBuffer) {
   CheckFrameBufferRelease();
 }
 #endif  // CONFIG_WEBM_IO
+
+// Minimal valid/corrupt Profile 0 VP9 frames (no encoder/WebM IO dependency).
+constexpr uint8_t kVp9Keyframe16x16[] = {
+  0x82, 0x49, 0x83, 0x42, 0x00, 0x00, 0xf0, 0x00, 0xf6, 0x06, 0x38,
+  0x24, 0x1c, 0x18, 0x42, 0x00, 0x00, 0x20, 0x40, 0x00, 0x22, 0x9b,
+  0xff, 0xff, 0x43, 0x83, 0xea, 0x44, 0xf1, 0xe3, 0x96, 0x34, 0x69,
+  0xfe, 0x66, 0xba, 0xc0, 0x66, 0xa1, 0x8b, 0xcb, 0x18, 0xc5, 0x31,
+  0xbe, 0xc4, 0xee, 0x08, 0x6f, 0x37, 0xa6, 0x08, 0xac, 0x00,
+};
+// Passes setup_frame_size() and sets hold_ref_buf=1, then fails on sz=0.
+constexpr uint8_t kVp9CorruptKeyframe16x16[] = {
+  0x83, 0x49, 0x83, 0x42, 0x00, 0x00, 0xf0,
+  0x00, 0xf0, 0x00, 0x05, 0x00, 0x00, 0x00,
+};
+// Intra-only (refresh_frame_flags=0x01) failing on sz=0 after hold_ref_buf=1.
+constexpr uint8_t kVp9CorruptIntraOnly16x16[] = {
+  0x85, 0xa4, 0xc1, 0xa1, 0x00, 0x80, 0x07, 0x80,
+  0x07, 0x80, 0x00, 0x28, 0x00, 0x00, 0x00,
+};
+// Valid 8x8 intra-only frame (refresh_frame_flags=0x01); trailing bytes are 0.
+constexpr uint8_t kVp9ValidIntraOnly8x8[83] = {
+  0x85, 0xa4, 0xc1, 0xa1, 0x00, 0x80, 0x03,
+  0x80, 0x03, 0x80, 0x00, 0x40, 0x00, 0x02,
+};
+constexpr uint8_t kBadMarker[] = { 0x00 };
+
+// VP9 decoder wrapper whose optional external allocator frees buffers
+// immediately on release (for ASan UAF detection) and flags leaks, null
+// releases, and double releases.
+struct ErrorDecoder {
+  explicit ErrorDecoder(bool use_ext = true, bool attach_priv = true)
+      : attach_priv_(attach_priv),
+        initialized(vpx_codec_dec_init(&ctx, vpx_codec_vp9_dx(), nullptr, 0) ==
+                    VPX_CODEC_OK) {
+    EXPECT_TRUE(initialized);
+    if (initialized && use_ext) {
+      EXPECT_EQ(VPX_CODEC_OK, vpx_codec_set_frame_buffer_functions(
+                                  &ctx, GetCb, ReleaseCb, this));
+    }
+  }
+  ~ErrorDecoder() {
+    if (initialized) {
+      EXPECT_EQ(VPX_CODEC_OK, vpx_codec_destroy(&ctx));
+    }
+    EXPECT_TRUE(live.empty());
+  }
+
+  static int GetCb(void *priv, size_t min_size, vpx_codec_frame_buffer_t *fb) {
+    if (fb == nullptr || min_size == 0) return -1;
+    auto *const d = reinterpret_cast<ErrorDecoder *>(priv);
+    std::unique_ptr<uint8_t[]> buf(new uint8_t[min_size]());
+    fb->data = buf.get();
+    fb->size = min_size;
+    fb->priv = d->attach_priv_ ? buf.get() : nullptr;
+    d->live.emplace(fb->data, std::move(buf));
+    ++d->allocs;
+    return 0;
+  }
+
+  static int ReleaseCb(void *priv, vpx_codec_frame_buffer_t *fb) {
+    auto *const d = reinterpret_cast<ErrorDecoder *>(priv);
+    if (fb == nullptr || fb->data == nullptr ||
+        (d->attach_priv_ && fb->priv == nullptr)) {
+      ADD_FAILURE() << "Unexpected null frame buffer release";
+      return 0;
+    }
+    if (d->attach_priv_) {
+      EXPECT_EQ(fb->priv, fb->data);
+    }
+    EXPECT_EQ(1u, d->live.erase(fb->data)) << "Double or unknown release";
+    return 0;
+  }
+
+  template <size_t N>
+  vpx_codec_err_t Decode(const uint8_t (&buf)[N]) {
+    return Decode(buf, N);
+  }
+  vpx_codec_err_t Decode(const uint8_t *buf, size_t len) {
+    return vpx_codec_decode(&ctx, buf, static_cast<unsigned int>(len), nullptr,
+                            0);
+  }
+
+  bool attach_priv_;
+  int allocs = 0;
+  std::map<uint8_t *, std::unique_ptr<uint8_t[]>> live;
+  vpx_codec_ctx_t ctx = {};
+  bool initialized = false;
+};
+
+void DecodeKeyframeAndGetY0(ErrorDecoder *dec, uint8_t *y0) {
+  ASSERT_EQ(VPX_CODEC_OK, dec->Decode(kVp9Keyframe16x16));
+  vpx_codec_iter_t iter = nullptr;
+  const vpx_image_t *const shown = vpx_codec_get_frame(&dec->ctx, &iter);
+  ASSERT_NE(shown, nullptr);
+  *y0 = shown->planes[VPX_PLANE_Y][0];
+  EXPECT_EQ(1u, dec->live.size());
+}
+
+void FillHiddenKeyframe(uint8_t (&out)[sizeof(kVp9Keyframe16x16)]) {
+  std::memcpy(out, kVp9Keyframe16x16, sizeof(out));
+  // Clear show_frame (bit 1 of byte 0) so current_video_frame stays 0.
+  out[0] &= static_cast<uint8_t>(~0x02);
+}
+
+void RunRefCtrlTest(int ctrl_id) {
+  ErrorDecoder dec;
+  uint8_t expected_y0 = 0;
+  ASSERT_NO_FATAL_FAILURE(DecodeKeyframeAndGetY0(&dec, &expected_y0));
+
+  // Failed frame is released while the prior mapped keyframe stays live.
+  EXPECT_EQ(VPX_CODEC_CORRUPT_FRAME, dec.Decode(kVp9CorruptKeyframe16x16));
+  EXPECT_EQ(1u, dec.live.size());
+
+  vpx_image_t img;
+  ASSERT_NE(vpx_img_alloc(&img, VPX_IMG_FMT_I420, 16, 16, 1), nullptr);
+  for (int p = 0; p < 3; ++p) {
+    std::memset(img.planes[p], 0x55 + p * 0x11,
+                static_cast<size_t>(img.stride[p]) * (p == 0 ? 16 : 8));
+  }
+  vpx_ref_frame_t ref = { VP8_LAST_FRAME, img };
+  // vp9_copy_reference_dec() / vp9_set_reference_dec() return the stale
+  // cm->error.error_code from the prior failed decode even on success.
+  EXPECT_EQ(VPX_CODEC_CORRUPT_FRAME,
+            vpx_codec_control_(&dec.ctx, ctrl_id, &ref));
+  if (ctrl_id == VP8_COPY_REFERENCE) {
+    EXPECT_EQ(expected_y0, img.planes[VPX_PLANE_Y][0]);
+  }
+  vpx_img_free(&img);
+}
+
+void ExpectNoPoolExhaustion(const uint8_t *frame, size_t len,
+                            vpx_codec_err_t expected) {
+  for (const bool use_ext : { false, true }) {
+    ErrorDecoder dec(use_ext);
+    for (int i = 0; i < 16; ++i) {
+      ASSERT_EQ(expected, dec.Decode(frame, len))
+          << "use_ext=" << use_ext << " iter=" << i;
+      const size_t want_live = (use_ext && expected == VPX_CODEC_OK) ? 1 : 0;
+      EXPECT_EQ(want_live, dec.live.size()) << "iter=" << i;
+      if (expected == VPX_CODEC_OK) {
+        EXPECT_NE(VPX_CODEC_OK, dec.Decode(kBadMarker));
+      }
+    }
+    EXPECT_EQ(VPX_CODEC_OK, dec.Decode(kVp9Keyframe16x16))
+        << "use_ext=" << use_ext;
+  }
+}
+
+TEST(ExternalFrameBufferErrorTest, CorruptKeyframeCopyReference) {
+  RunRefCtrlTest(VP8_COPY_REFERENCE);
+}
+
+TEST(ExternalFrameBufferErrorTest, CorruptKeyframeSetReference) {
+  RunRefCtrlTest(VP8_SET_REFERENCE);
+}
+
+TEST(ExternalFrameBufferErrorTest, CorruptKeyframeShowExistingGetReference) {
+  ErrorDecoder dec;
+  uint8_t expected_y0 = 0;
+  ASSERT_NO_FATAL_FAILURE(DecodeKeyframeAndGetY0(&dec, &expected_y0));
+  EXPECT_EQ(VPX_CODEC_CORRUPT_FRAME, dec.Decode(kVp9CorruptKeyframe16x16));
+  EXPECT_EQ(1u, dec.live.size());
+
+  constexpr uint8_t kShowExisting0[] = { 0x88, 0x00 };
+  EXPECT_EQ(VPX_CODEC_OK, dec.Decode(kShowExisting0));
+  vp9_ref_frame_t ref = {};
+  ASSERT_EQ(VPX_CODEC_OK, vpx_codec_control(&dec.ctx, VP9_GET_REFERENCE, &ref));
+  ASSERT_NE(ref.img.planes[VPX_PLANE_Y], nullptr);
+  EXPECT_EQ(expected_y0, ref.img.planes[VPX_PLANE_Y][0]);
+}
+
+TEST(ExternalFrameBufferErrorTest, HiddenKeyframeGetReferenceReturnsError) {
+  uint8_t hidden_kf[sizeof(kVp9Keyframe16x16)];
+  FillHiddenKeyframe(hidden_kf);
+  ErrorDecoder dec;
+  vp9_ref_frame_t ref = {};
+
+  // No shown frame yet (cur_show_frame_fb_idx starts at INVALID_IDX).
+  ASSERT_EQ(VPX_CODEC_OK, dec.Decode(hidden_kf));
+  EXPECT_EQ(VPX_CODEC_ERROR,
+            vpx_codec_control(&dec.ctx, VP9_GET_REFERENCE, &ref));
+
+  // Shown keyframe replaced by hidden keyframes: both the released slot and
+  // its subsequent reuse must be rejected.
+  ASSERT_EQ(VPX_CODEC_OK, dec.Decode(kVp9Keyframe16x16));
+  ASSERT_EQ(VPX_CODEC_OK, dec.Decode(hidden_kf));
+  EXPECT_EQ(VPX_CODEC_ERROR,
+            vpx_codec_control(&dec.ctx, VP9_GET_REFERENCE, &ref));
+  ASSERT_EQ(VPX_CODEC_OK, dec.Decode(hidden_kf));
+  EXPECT_EQ(VPX_CODEC_ERROR,
+            vpx_codec_control(&dec.ctx, VP9_GET_REFERENCE, &ref));
+}
+
+TEST(ExternalFrameBufferErrorTest, CorruptIntraOnlyDoesNotExhaustPool) {
+  ExpectNoPoolExhaustion(kVp9CorruptIntraOnly16x16,
+                         sizeof(kVp9CorruptIntraOnly16x16),
+                         VPX_CODEC_CORRUPT_FRAME);
+}
+
+TEST(ExternalFrameBufferErrorTest, ResyncKeyframeDoesNotReleaseUnallocated) {
+  constexpr uint8_t kTruncated[] = { 0x82, 0x00, 0x00, 0x00 };
+  ErrorDecoder dec;
+  ASSERT_EQ(VPX_CODEC_OK, dec.Decode(kVp9Keyframe16x16));
+  EXPECT_NE(VPX_CODEC_OK, dec.Decode(kTruncated));
+  // Resync keyframe calls flush_all_fb_on_key(); consecutive errors hit
+  // unallocated-slot release on vp9_receive_compressed_data() entry.
+  ASSERT_EQ(VPX_CODEC_OK, dec.Decode(kVp9Keyframe16x16));
+  EXPECT_NE(VPX_CODEC_OK, dec.Decode(kBadMarker));
+  EXPECT_NE(VPX_CODEC_OK, dec.Decode(kBadMarker));
+  ASSERT_EQ(VPX_CODEC_OK, dec.Decode(kVp9Keyframe16x16));
+}
+
+TEST(ExternalFrameBufferErrorTest, NullPrivCallbackReleasesBuffers) {
+  ErrorDecoder dec(/*use_ext=*/true, /*attach_priv=*/false);
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_EQ(VPX_CODEC_OK, dec.Decode(kVp9Keyframe16x16)) << "iter=" << i;
+    EXPECT_EQ(1u, dec.live.size()) << "iter=" << i;
+  }
+  EXPECT_EQ(16, dec.allocs);
+}
+
+TEST(ExternalFrameBufferErrorTest, IntraOnlyResyncDoesNotExhaustPool) {
+  ExpectNoPoolExhaustion(kVp9ValidIntraOnly8x8, sizeof(kVp9ValidIntraOnly8x8),
+                         VPX_CODEC_OK);
+}
+
+TEST(ExternalFrameBufferErrorTest, HiddenKeyframeResyncDoesNotExhaustPool) {
+  uint8_t hidden_kf[sizeof(kVp9Keyframe16x16)];
+  FillHiddenKeyframe(hidden_kf);
+  ExpectNoPoolExhaustion(hidden_kf, sizeof(hidden_kf), VPX_CODEC_OK);
+}
 
 VP9_INSTANTIATE_TEST_SUITE(
     ExternalFrameBufferMD5Test,

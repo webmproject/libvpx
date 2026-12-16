@@ -499,9 +499,13 @@ static vpx_codec_err_t ctrl_get_reference(vpx_codec_alg_priv_t *ctx,
 
   if (data) {
     if (ctx->pbi) {
-      const int fb_idx = ctx->pbi->common.cur_show_frame_fb_idx;
-      YV12_BUFFER_CONFIG *fb = get_buf_frame(&ctx->pbi->common, fb_idx);
-      if (fb == NULL) return VPX_CODEC_ERROR;
+      VP9_COMMON *const cm = &ctx->pbi->common;
+      const int fb_idx = cm->cur_show_frame_fb_idx;
+      YV12_BUFFER_CONFIG *fb = get_buf_frame(cm, fb_idx);
+      if (fb == NULL || cm->buffer_pool->frame_bufs[fb_idx].released ||
+          cm->buffer_pool->frame_bufs[fb_idx].raw_frame_buffer.data == NULL) {
+        return VPX_CODEC_ERROR;
+      }
       yuvconfig2image(&data->img, fb, NULL);
       return VPX_CODEC_OK;
     } else {
