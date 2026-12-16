@@ -12,8 +12,9 @@
 
 #include "./vpx_dsp_rtcd.h"
 #include "vpx_dsp/txfm_common.h"
+#include "vpx_dsp/x86/inv_txfm_avx2.h"
 #include "vpx_dsp/x86/transpose_avx2.h"
-#include "vpx_dsp/x86/txfm_common_avx2.h"
+#include "vpx_ports/compiler_attributes.h"
 
 static INLINE void idct_load16x16(const tran_low_t *input, __m256i *in,
                                   int stride) {
@@ -37,47 +38,22 @@ static INLINE void idct_load16x16(const tran_low_t *input, __m256i *in,
   }
 }
 
-static INLINE __m256i dct_round_shift_avx2(__m256i in) {
-  const __m256i t = _mm256_add_epi32(in, _mm256_set1_epi32(DCT_CONST_ROUNDING));
-  return _mm256_srai_epi32(t, DCT_CONST_BITS);
-}
-
-static INLINE __m256i idct_madd_round_shift_avx2(__m256i *in, __m256i *cospi) {
-  const __m256i t = _mm256_madd_epi16(*in, *cospi);
-  return dct_round_shift_avx2(t);
-}
-
-// Calculate the dot product between in0/1 and x and wrap to short.
-static INLINE __m256i idct_calc_wraplow_avx2(__m256i *in0, __m256i *in1,
-                                             __m256i *x) {
-  const __m256i t0 = idct_madd_round_shift_avx2(in0, x);
-  const __m256i t1 = idct_madd_round_shift_avx2(in1, x);
-  return _mm256_packs_epi32(t0, t1);
-}
-
-// Multiply elements by constants and add them together.
-static INLINE void butterfly16(__m256i in0, __m256i in1, int c0, int c1,
-                               __m256i *out0, __m256i *out1) {
-  __m256i cst0 = pair_set_epi16_avx2(c0, -c1);
-  __m256i cst1 = pair_set_epi16_avx2(c1, c0);
-  __m256i lo = _mm256_unpacklo_epi16(in0, in1);
-  __m256i hi = _mm256_unpackhi_epi16(in0, in1);
-  *out0 = idct_calc_wraplow_avx2(&lo, &hi, &cst0);
-  *out1 = idct_calc_wraplow_avx2(&lo, &hi, &cst1);
-}
-
-static INLINE void idct16_16col(__m256i *in, __m256i *out) {
+// Keep 1D IDCT non-inlined so vpx_idct16x16_256_add_avx2 and
+// vp9_iht16x16_256_add_avx2 share one copy.
+VPX_NOINLINE void vpx_idct16_16col_avx2(__m256i *io) {
   __m256i step1[16], step2[16];
 
   // stage 2
-  butterfly16(in[1], in[15], cospi_30_64, cospi_2_64, &step2[8], &step2[15]);
-  butterfly16(in[9], in[7], cospi_14_64, cospi_18_64, &step2[9], &step2[14]);
-  butterfly16(in[5], in[11], cospi_22_64, cospi_10_64, &step2[10], &step2[13]);
-  butterfly16(in[13], in[3], cospi_6_64, cospi_26_64, &step2[11], &step2[12]);
+  butterfly_avx2(io[1], io[15], cospi_30_64, cospi_2_64, &step2[8], &step2[15]);
+  butterfly_avx2(io[9], io[7], cospi_14_64, cospi_18_64, &step2[9], &step2[14]);
+  butterfly_avx2(io[5], io[11], cospi_22_64, cospi_10_64, &step2[10],
+                 &step2[13]);
+  butterfly_avx2(io[13], io[3], cospi_6_64, cospi_26_64, &step2[11],
+                 &step2[12]);
 
   // stage 3
-  butterfly16(in[2], in[14], cospi_28_64, cospi_4_64, &step1[4], &step1[7]);
-  butterfly16(in[10], in[6], cospi_12_64, cospi_20_64, &step1[5], &step1[6]);
+  butterfly_avx2(io[2], io[14], cospi_28_64, cospi_4_64, &step1[4], &step1[7]);
+  butterfly_avx2(io[10], io[6], cospi_12_64, cospi_20_64, &step1[5], &step1[6]);
   step1[8] = _mm256_add_epi16(step2[8], step2[9]);
   step1[9] = _mm256_sub_epi16(step2[8], step2[9]);
   step1[10] = _mm256_sub_epi16(step2[11], step2[10]);
@@ -88,12 +64,12 @@ static INLINE void idct16_16col(__m256i *in, __m256i *out) {
   step1[15] = _mm256_add_epi16(step2[14], step2[15]);
 
   // stage 4
-  butterfly16(in[0], in[8], cospi_16_64, cospi_16_64, &step2[1], &step2[0]);
-  butterfly16(in[4], in[12], cospi_24_64, cospi_8_64, &step2[2], &step2[3]);
-  butterfly16(step1[14], step1[9], cospi_24_64, cospi_8_64, &step2[9],
-              &step2[14]);
-  butterfly16(step1[10], step1[13], -cospi_8_64, -cospi_24_64, &step2[13],
-              &step2[10]);
+  butterfly_avx2(io[0], io[8], cospi_16_64, cospi_16_64, &step2[1], &step2[0]);
+  butterfly_avx2(io[4], io[12], cospi_24_64, cospi_8_64, &step2[2], &step2[3]);
+  butterfly_avx2(step1[14], step1[9], cospi_24_64, cospi_8_64, &step2[9],
+                 &step2[14]);
+  butterfly_avx2(step1[10], step1[13], -cospi_8_64, -cospi_24_64, &step2[13],
+                 &step2[10]);
   step2[5] = _mm256_sub_epi16(step1[4], step1[5]);
   step1[4] = _mm256_add_epi16(step1[4], step1[5]);
   step2[6] = _mm256_sub_epi16(step1[7], step1[6]);
@@ -108,8 +84,8 @@ static INLINE void idct16_16col(__m256i *in, __m256i *out) {
   step1[1] = _mm256_add_epi16(step2[1], step2[2]);
   step1[2] = _mm256_sub_epi16(step2[1], step2[2]);
   step1[3] = _mm256_sub_epi16(step2[0], step2[3]);
-  butterfly16(step2[6], step2[5], cospi_16_64, cospi_16_64, &step1[5],
-              &step1[6]);
+  butterfly_avx2(step2[6], step2[5], cospi_16_64, cospi_16_64, &step1[5],
+                 &step1[6]);
   step1[8] = _mm256_add_epi16(step2[8], step2[11]);
   step1[9] = _mm256_add_epi16(step2[9], step2[10]);
   step1[10] = _mm256_sub_epi16(step2[9], step2[10]);
@@ -128,28 +104,28 @@ static INLINE void idct16_16col(__m256i *in, __m256i *out) {
   step2[5] = _mm256_sub_epi16(step1[2], step1[5]);
   step2[6] = _mm256_sub_epi16(step1[1], step1[6]);
   step2[7] = _mm256_sub_epi16(step1[0], step1[7]);
-  butterfly16(step1[13], step1[10], cospi_16_64, cospi_16_64, &step2[10],
-              &step2[13]);
-  butterfly16(step1[12], step1[11], cospi_16_64, cospi_16_64, &step2[11],
-              &step2[12]);
+  butterfly_avx2(step1[13], step1[10], cospi_16_64, cospi_16_64, &step2[10],
+                 &step2[13]);
+  butterfly_avx2(step1[12], step1[11], cospi_16_64, cospi_16_64, &step2[11],
+                 &step2[12]);
 
   // stage 7
-  out[0] = _mm256_add_epi16(step2[0], step1[15]);
-  out[1] = _mm256_add_epi16(step2[1], step1[14]);
-  out[2] = _mm256_add_epi16(step2[2], step2[13]);
-  out[3] = _mm256_add_epi16(step2[3], step2[12]);
-  out[4] = _mm256_add_epi16(step2[4], step2[11]);
-  out[5] = _mm256_add_epi16(step2[5], step2[10]);
-  out[6] = _mm256_add_epi16(step2[6], step1[9]);
-  out[7] = _mm256_add_epi16(step2[7], step1[8]);
-  out[8] = _mm256_sub_epi16(step2[7], step1[8]);
-  out[9] = _mm256_sub_epi16(step2[6], step1[9]);
-  out[10] = _mm256_sub_epi16(step2[5], step2[10]);
-  out[11] = _mm256_sub_epi16(step2[4], step2[11]);
-  out[12] = _mm256_sub_epi16(step2[3], step2[12]);
-  out[13] = _mm256_sub_epi16(step2[2], step2[13]);
-  out[14] = _mm256_sub_epi16(step2[1], step1[14]);
-  out[15] = _mm256_sub_epi16(step2[0], step1[15]);
+  io[0] = _mm256_add_epi16(step2[0], step1[15]);
+  io[1] = _mm256_add_epi16(step2[1], step1[14]);
+  io[2] = _mm256_add_epi16(step2[2], step2[13]);
+  io[3] = _mm256_add_epi16(step2[3], step2[12]);
+  io[4] = _mm256_add_epi16(step2[4], step2[11]);
+  io[5] = _mm256_add_epi16(step2[5], step2[10]);
+  io[6] = _mm256_add_epi16(step2[6], step1[9]);
+  io[7] = _mm256_add_epi16(step2[7], step1[8]);
+  io[8] = _mm256_sub_epi16(step2[7], step1[8]);
+  io[9] = _mm256_sub_epi16(step2[6], step1[9]);
+  io[10] = _mm256_sub_epi16(step2[5], step2[10]);
+  io[11] = _mm256_sub_epi16(step2[4], step2[11]);
+  io[12] = _mm256_sub_epi16(step2[3], step2[12]);
+  io[13] = _mm256_sub_epi16(step2[2], step2[13]);
+  io[14] = _mm256_sub_epi16(step2[1], step1[14]);
+  io[15] = _mm256_sub_epi16(step2[0], step1[15]);
 }
 
 static INLINE void recon_and_store16(uint8_t *dest, __m256i in_x) {
@@ -199,10 +175,10 @@ void vpx_idct16x16_256_add_avx2(const tran_low_t *input, uint8_t *dest,
   idct_load16x16(input, in, 16);
 
   transpose_16bit_16x16_avx2(in, in);
-  idct16_16col(in, in);
+  vpx_idct16_16col_avx2(in);
 
   transpose_16bit_16x16_avx2(in, in);
-  idct16_16col(in, in);
+  vpx_idct16_16col_avx2(in);
 
   for (i = 0; i < 16; ++i) {
     write_buffer_16x1(dest + i * stride, in[i]);
@@ -228,12 +204,13 @@ static INLINE void idct32_1024_16x32_quarter_1(__m256i *in, __m256i *out) {
   __m256i step1[8], step2[8];
 
   // stage 3
-  butterfly16(in[4], in[28], cospi_28_64, cospi_4_64, &step1[4], &step1[7]);
-  butterfly16(in[20], in[12], cospi_12_64, cospi_20_64, &step1[5], &step1[6]);
+  butterfly_avx2(in[4], in[28], cospi_28_64, cospi_4_64, &step1[4], &step1[7]);
+  butterfly_avx2(in[20], in[12], cospi_12_64, cospi_20_64, &step1[5],
+                 &step1[6]);
 
   // stage 4
-  butterfly16(in[0], in[16], cospi_16_64, cospi_16_64, &step2[1], &step2[0]);
-  butterfly16(in[8], in[24], cospi_24_64, cospi_8_64, &step2[2], &step2[3]);
+  butterfly_avx2(in[0], in[16], cospi_16_64, cospi_16_64, &step2[1], &step2[0]);
+  butterfly_avx2(in[8], in[24], cospi_24_64, cospi_8_64, &step2[2], &step2[3]);
   step2[4] = _mm256_add_epi16(step1[4], step1[5]);
   step2[5] = _mm256_sub_epi16(step1[4], step1[5]);
   step2[6] = _mm256_sub_epi16(step1[7], step1[6]);
@@ -245,8 +222,8 @@ static INLINE void idct32_1024_16x32_quarter_1(__m256i *in, __m256i *out) {
   step1[2] = _mm256_sub_epi16(step2[1], step2[2]);
   step1[3] = _mm256_sub_epi16(step2[0], step2[3]);
   step1[4] = step2[4];
-  butterfly16(step2[6], step2[5], cospi_16_64, cospi_16_64, &step1[5],
-              &step1[6]);
+  butterfly_avx2(step2[6], step2[5], cospi_16_64, cospi_16_64, &step1[5],
+                 &step1[6]);
   step1[7] = step2[7];
 
   // stage 6
@@ -267,10 +244,10 @@ static INLINE void idct32_16x32_quarter_2_stage_4_to_6(__m256i *step1,
   // stage 4
   step2[8] = step1[8];
   step2[15] = step1[15];
-  butterfly16(step1[14], step1[9], cospi_24_64, cospi_8_64, &step2[9],
-              &step2[14]);
-  butterfly16(step1[13], step1[10], -cospi_8_64, cospi_24_64, &step2[10],
-              &step2[13]);
+  butterfly_avx2(step1[14], step1[9], cospi_24_64, cospi_8_64, &step2[9],
+                 &step2[14]);
+  butterfly_avx2(step1[13], step1[10], -cospi_8_64, cospi_24_64, &step2[10],
+                 &step2[13]);
   step2[11] = step1[11];
   step2[12] = step1[12];
 
@@ -287,10 +264,10 @@ static INLINE void idct32_16x32_quarter_2_stage_4_to_6(__m256i *step1,
   // stage 6
   out[8] = step1[8];
   out[9] = step1[9];
-  butterfly16(step1[13], step1[10], cospi_16_64, cospi_16_64, &out[10],
-              &out[13]);
-  butterfly16(step1[12], step1[11], cospi_16_64, cospi_16_64, &out[11],
-              &out[12]);
+  butterfly_avx2(step1[13], step1[10], cospi_16_64, cospi_16_64, &out[10],
+                 &out[13]);
+  butterfly_avx2(step1[12], step1[11], cospi_16_64, cospi_16_64, &out[11],
+                 &out[12]);
   out[14] = step1[14];
   out[15] = step1[15];
 }
@@ -302,10 +279,13 @@ static INLINE void idct32_1024_16x32_quarter_2(__m256i *in, __m256i *out) {
   __m256i step1[16], step2[16];
 
   // stage 2
-  butterfly16(in[2], in[30], cospi_30_64, cospi_2_64, &step2[8], &step2[15]);
-  butterfly16(in[18], in[14], cospi_14_64, cospi_18_64, &step2[9], &step2[14]);
-  butterfly16(in[10], in[22], cospi_22_64, cospi_10_64, &step2[10], &step2[13]);
-  butterfly16(in[26], in[6], cospi_6_64, cospi_26_64, &step2[11], &step2[12]);
+  butterfly_avx2(in[2], in[30], cospi_30_64, cospi_2_64, &step2[8], &step2[15]);
+  butterfly_avx2(in[18], in[14], cospi_14_64, cospi_18_64, &step2[9],
+                 &step2[14]);
+  butterfly_avx2(in[10], in[22], cospi_22_64, cospi_10_64, &step2[10],
+                 &step2[13]);
+  butterfly_avx2(in[26], in[6], cospi_6_64, cospi_26_64, &step2[11],
+                 &step2[12]);
 
   // stage 3
   step1[8] = _mm256_add_epi16(step2[8], step2[9]);
@@ -346,14 +326,14 @@ static INLINE void idct32_16x32_quarter_3_4_stage_4_to_7(__m256i *step1,
   // stage 5
   step1[16] = step2[16];
   step1[17] = step2[17];
-  butterfly16(step2[29], step2[18], cospi_24_64, cospi_8_64, &step1[18],
-              &step1[29]);
-  butterfly16(step2[28], step2[19], cospi_24_64, cospi_8_64, &step1[19],
-              &step1[28]);
-  butterfly16(step2[27], step2[20], -cospi_8_64, cospi_24_64, &step1[20],
-              &step1[27]);
-  butterfly16(step2[26], step2[21], -cospi_8_64, cospi_24_64, &step1[21],
-              &step1[26]);
+  butterfly_avx2(step2[29], step2[18], cospi_24_64, cospi_8_64, &step1[18],
+                 &step1[29]);
+  butterfly_avx2(step2[28], step2[19], cospi_24_64, cospi_8_64, &step1[19],
+                 &step1[28]);
+  butterfly_avx2(step2[27], step2[20], -cospi_8_64, cospi_24_64, &step1[20],
+                 &step1[27]);
+  butterfly_avx2(step2[26], step2[21], -cospi_8_64, cospi_24_64, &step1[21],
+                 &step1[26]);
   step1[22] = step2[22];
   step1[23] = step2[23];
   step1[24] = step2[24];
@@ -381,14 +361,14 @@ static INLINE void idct32_16x32_quarter_3_4_stage_4_to_7(__m256i *step1,
   out[31] = _mm256_add_epi16(step1[24], step1[31]);
 
   // stage 7
-  butterfly16(step2[27], step2[20], cospi_16_64, cospi_16_64, &out[20],
-              &out[27]);
-  butterfly16(step2[26], step2[21], cospi_16_64, cospi_16_64, &out[21],
-              &out[26]);
-  butterfly16(step2[25], step2[22], cospi_16_64, cospi_16_64, &out[22],
-              &out[25]);
-  butterfly16(step2[24], step2[23], cospi_16_64, cospi_16_64, &out[23],
-              &out[24]);
+  butterfly_avx2(step2[27], step2[20], cospi_16_64, cospi_16_64, &out[20],
+                 &out[27]);
+  butterfly_avx2(step2[26], step2[21], cospi_16_64, cospi_16_64, &out[21],
+                 &out[26]);
+  butterfly_avx2(step2[25], step2[22], cospi_16_64, cospi_16_64, &out[22],
+                 &out[25]);
+  butterfly_avx2(step2[24], step2[23], cospi_16_64, cospi_16_64, &out[23],
+                 &out[24]);
 }
 
 static INLINE void idct32_1024_16x32_quarter_1_2(__m256i *in, __m256i *out) {
@@ -415,16 +395,24 @@ static INLINE void idct32_1024_16x32_quarter_3_4(__m256i *in, __m256i *out) {
   __m256i step1[32], step2[32];
 
   // stage 1
-  butterfly16(in[1], in[31], cospi_31_64, cospi_1_64, &step1[16], &step1[31]);
-  butterfly16(in[17], in[15], cospi_15_64, cospi_17_64, &step1[17], &step1[30]);
-  butterfly16(in[9], in[23], cospi_23_64, cospi_9_64, &step1[18], &step1[29]);
-  butterfly16(in[25], in[7], cospi_7_64, cospi_25_64, &step1[19], &step1[28]);
+  butterfly_avx2(in[1], in[31], cospi_31_64, cospi_1_64, &step1[16],
+                 &step1[31]);
+  butterfly_avx2(in[17], in[15], cospi_15_64, cospi_17_64, &step1[17],
+                 &step1[30]);
+  butterfly_avx2(in[9], in[23], cospi_23_64, cospi_9_64, &step1[18],
+                 &step1[29]);
+  butterfly_avx2(in[25], in[7], cospi_7_64, cospi_25_64, &step1[19],
+                 &step1[28]);
 
-  butterfly16(in[5], in[27], cospi_27_64, cospi_5_64, &step1[20], &step1[27]);
-  butterfly16(in[21], in[11], cospi_11_64, cospi_21_64, &step1[21], &step1[26]);
+  butterfly_avx2(in[5], in[27], cospi_27_64, cospi_5_64, &step1[20],
+                 &step1[27]);
+  butterfly_avx2(in[21], in[11], cospi_11_64, cospi_21_64, &step1[21],
+                 &step1[26]);
 
-  butterfly16(in[13], in[19], cospi_19_64, cospi_13_64, &step1[22], &step1[25]);
-  butterfly16(in[29], in[3], cospi_3_64, cospi_29_64, &step1[23], &step1[24]);
+  butterfly_avx2(in[13], in[19], cospi_19_64, cospi_13_64, &step1[22],
+                 &step1[25]);
+  butterfly_avx2(in[29], in[3], cospi_3_64, cospi_29_64, &step1[23],
+                 &step1[24]);
 
   // stage 2
   step2[16] = _mm256_add_epi16(step1[16], step1[17]);
@@ -448,16 +436,16 @@ static INLINE void idct32_1024_16x32_quarter_3_4(__m256i *in, __m256i *out) {
   // stage 3
   step1[16] = step2[16];
   step1[31] = step2[31];
-  butterfly16(step2[30], step2[17], cospi_28_64, cospi_4_64, &step1[17],
-              &step1[30]);
-  butterfly16(step2[29], step2[18], -cospi_4_64, cospi_28_64, &step1[18],
-              &step1[29]);
+  butterfly_avx2(step2[30], step2[17], cospi_28_64, cospi_4_64, &step1[17],
+                 &step1[30]);
+  butterfly_avx2(step2[29], step2[18], -cospi_4_64, cospi_28_64, &step1[18],
+                 &step1[29]);
   step1[19] = step2[19];
   step1[20] = step2[20];
-  butterfly16(step2[26], step2[21], cospi_12_64, cospi_20_64, &step1[21],
-              &step1[26]);
-  butterfly16(step2[25], step2[22], -cospi_20_64, cospi_12_64, &step1[22],
-              &step1[25]);
+  butterfly_avx2(step2[26], step2[21], cospi_12_64, cospi_20_64, &step1[21],
+                 &step1[26]);
+  butterfly_avx2(step2[25], step2[22], -cospi_20_64, cospi_12_64, &step1[22],
+                 &step1[25]);
   step1[23] = step2[23];
   step1[24] = step2[24];
   step1[27] = step2[27];
