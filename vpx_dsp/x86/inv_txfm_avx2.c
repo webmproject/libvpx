@@ -12,12 +12,8 @@
 
 #include "./vpx_dsp_rtcd.h"
 #include "vpx_dsp/txfm_common.h"
-
-#define PAIR256_SET_EPI16(a, b)                                            \
-  _mm256_set_epi16((int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a))
+#include "vpx_dsp/x86/transpose_avx2.h"
+#include "vpx_dsp/x86/txfm_common_avx2.h"
 
 static INLINE void idct_load16x16(const tran_low_t *input, __m256i *in,
                                   int stride) {
@@ -62,8 +58,8 @@ static INLINE __m256i idct_calc_wraplow_avx2(__m256i *in0, __m256i *in1,
 // Multiply elements by constants and add them together.
 static INLINE void butterfly16(__m256i in0, __m256i in1, int c0, int c1,
                                __m256i *out0, __m256i *out1) {
-  __m256i cst0 = PAIR256_SET_EPI16(c0, -c1);
-  __m256i cst1 = PAIR256_SET_EPI16(c1, c0);
+  __m256i cst0 = pair_set_epi16_avx2(c0, -c1);
+  __m256i cst1 = pair_set_epi16_avx2(c1, c0);
   __m256i lo = _mm256_unpacklo_epi16(in0, in1);
   __m256i hi = _mm256_unpackhi_epi16(in0, in1);
   *out0 = idct_calc_wraplow_avx2(&lo, &hi, &cst0);
@@ -192,86 +188,6 @@ static INLINE void store_buffer_16x32(__m256i *in, uint8_t *dst, int stride) {
     dst += stride;
     j += 2;
   }
-}
-
-static INLINE void transpose2_8x8_avx2(__m256i *in, __m256i *out) {
-  int i;
-  __m256i t[16], u[16];
-  // (1st, 2nd) ==> (lo, hi)
-  //   (0, 1)   ==>  (0, 1)
-  //   (2, 3)   ==>  (2, 3)
-  //   (4, 5)   ==>  (4, 5)
-  //   (6, 7)   ==>  (6, 7)
-  for (i = 0; i < 4; i++) {
-    t[2 * i] = _mm256_unpacklo_epi16(in[2 * i], in[2 * i + 1]);
-    t[2 * i + 1] = _mm256_unpackhi_epi16(in[2 * i], in[2 * i + 1]);
-  }
-
-  // (1st, 2nd) ==> (lo, hi)
-  //   (0, 2)   ==>  (0, 2)
-  //   (1, 3)   ==>  (1, 3)
-  //   (4, 6)   ==>  (4, 6)
-  //   (5, 7)   ==>  (5, 7)
-  for (i = 0; i < 2; i++) {
-    u[i] = _mm256_unpacklo_epi32(t[i], t[i + 2]);
-    u[i + 2] = _mm256_unpackhi_epi32(t[i], t[i + 2]);
-
-    u[i + 4] = _mm256_unpacklo_epi32(t[i + 4], t[i + 6]);
-    u[i + 6] = _mm256_unpackhi_epi32(t[i + 4], t[i + 6]);
-  }
-
-  // (1st, 2nd) ==> (lo, hi)
-  //   (0, 4)   ==>  (0, 1)
-  //   (1, 5)   ==>  (4, 5)
-  //   (2, 6)   ==>  (2, 3)
-  //   (3, 7)   ==>  (6, 7)
-  for (i = 0; i < 2; i++) {
-    out[2 * i] = _mm256_unpacklo_epi64(u[2 * i], u[2 * i + 4]);
-    out[2 * i + 1] = _mm256_unpackhi_epi64(u[2 * i], u[2 * i + 4]);
-
-    out[2 * i + 4] = _mm256_unpacklo_epi64(u[2 * i + 1], u[2 * i + 5]);
-    out[2 * i + 5] = _mm256_unpackhi_epi64(u[2 * i + 1], u[2 * i + 5]);
-  }
-}
-
-static INLINE void transpose_16bit_16x16_avx2(__m256i *in, __m256i *out) {
-  __m256i t[16];
-
-#define LOADL(idx)                                                            \
-  t[idx] = _mm256_castsi128_si256(_mm_load_si128((__m128i const *)&in[idx])); \
-  t[idx] = _mm256_inserti128_si256(                                           \
-      t[idx], _mm_load_si128((__m128i const *)&in[(idx) + 8]), 1);
-
-#define LOADR(idx)                                                           \
-  t[8 + (idx)] =                                                             \
-      _mm256_castsi128_si256(_mm_load_si128((__m128i const *)&in[idx] + 1)); \
-  t[8 + (idx)] = _mm256_inserti128_si256(                                    \
-      t[8 + (idx)], _mm_load_si128((__m128i const *)&in[(idx) + 8] + 1), 1);
-
-  // load left 8x16
-  LOADL(0)
-  LOADL(1)
-  LOADL(2)
-  LOADL(3)
-  LOADL(4)
-  LOADL(5)
-  LOADL(6)
-  LOADL(7)
-
-  // load right 8x16
-  LOADR(0)
-  LOADR(1)
-  LOADR(2)
-  LOADR(3)
-  LOADR(4)
-  LOADR(5)
-  LOADR(6)
-  LOADR(7)
-
-  // get the top 16x8 result
-  transpose2_8x8_avx2(t, out);
-  // get the bottom 16x8 result
-  transpose2_8x8_avx2(&t[8], &out[8]);
 }
 
 void vpx_idct16x16_256_add_avx2(const tran_low_t *input, uint8_t *dest,

@@ -15,6 +15,8 @@
 #include "./vpx_dsp_rtcd.h"
 
 #include "vpx_dsp/txfm_common.h"
+#include "vpx_dsp/x86/transpose_avx2.h"
+#include "vpx_dsp/x86/txfm_common_avx2.h"
 
 static VPX_FORCE_INLINE __m256i fdct_sat_track(__m256i v, __m256i *max_abs) {
   *max_abs = _mm256_max_epu16(*max_abs, _mm256_abs_epi16(v));
@@ -84,88 +86,6 @@ static VPX_FORCE_INLINE void load_buffer_16bit_to_16bit_avx2(
   }
 }
 
-static INLINE void transpose2_8x8_avx2(const __m256i *const in,
-                                       __m256i *const out) {
-  int i;
-  __m256i t[16], u[16];
-  // (1st, 2nd) ==> (lo, hi)
-  //   (0, 1)   ==>  (0, 1)
-  //   (2, 3)   ==>  (2, 3)
-  //   (4, 5)   ==>  (4, 5)
-  //   (6, 7)   ==>  (6, 7)
-  for (i = 0; i < 4; i++) {
-    t[2 * i] = _mm256_unpacklo_epi16(in[2 * i], in[2 * i + 1]);
-    t[2 * i + 1] = _mm256_unpackhi_epi16(in[2 * i], in[2 * i + 1]);
-  }
-
-  // (1st, 2nd) ==> (lo, hi)
-  //   (0, 2)   ==>  (0, 2)
-  //   (1, 3)   ==>  (1, 3)
-  //   (4, 6)   ==>  (4, 6)
-  //   (5, 7)   ==>  (5, 7)
-  for (i = 0; i < 2; i++) {
-    u[i] = _mm256_unpacklo_epi32(t[i], t[i + 2]);
-    u[i + 2] = _mm256_unpackhi_epi32(t[i], t[i + 2]);
-
-    u[i + 4] = _mm256_unpacklo_epi32(t[i + 4], t[i + 6]);
-    u[i + 6] = _mm256_unpackhi_epi32(t[i + 4], t[i + 6]);
-  }
-
-  // (1st, 2nd) ==> (lo, hi)
-  //   (0, 4)   ==>  (0, 1)
-  //   (1, 5)   ==>  (4, 5)
-  //   (2, 6)   ==>  (2, 3)
-  //   (3, 7)   ==>  (6, 7)
-  for (i = 0; i < 2; i++) {
-    out[2 * i] = _mm256_unpacklo_epi64(u[2 * i], u[2 * i + 4]);
-    out[2 * i + 1] = _mm256_unpackhi_epi64(u[2 * i], u[2 * i + 4]);
-
-    out[2 * i + 4] = _mm256_unpacklo_epi64(u[2 * i + 1], u[2 * i + 5]);
-    out[2 * i + 5] = _mm256_unpackhi_epi64(u[2 * i + 1], u[2 * i + 5]);
-  }
-}
-
-static INLINE void transpose_16bit_16x16_avx2(const __m256i *const in,
-                                              __m256i *const out) {
-  __m256i t[16];
-
-#define LOADL(idx)                                                            \
-  t[idx] = _mm256_castsi128_si256(_mm_load_si128((__m128i const *)&in[idx])); \
-  t[idx] = _mm256_inserti128_si256(                                           \
-      t[idx], _mm_load_si128((__m128i const *)&in[idx + 8]), 1);
-
-#define LOADR(idx)                                                           \
-  t[8 + idx] =                                                               \
-      _mm256_castsi128_si256(_mm_load_si128((__m128i const *)&in[idx] + 1)); \
-  t[8 + idx] = _mm256_inserti128_si256(                                      \
-      t[8 + idx], _mm_load_si128((__m128i const *)&in[idx + 8] + 1), 1);
-
-  // load left 8x16
-  LOADL(0)
-  LOADL(1)
-  LOADL(2)
-  LOADL(3)
-  LOADL(4)
-  LOADL(5)
-  LOADL(6)
-  LOADL(7)
-
-  // load right 8x16
-  LOADR(0)
-  LOADR(1)
-  LOADR(2)
-  LOADR(3)
-  LOADR(4)
-  LOADR(5)
-  LOADR(6)
-  LOADR(7)
-
-  // get the top 16x8 result
-  transpose2_8x8_avx2(t, out);
-  // get the bottom 16x8 result
-  transpose2_8x8_avx2(&t[8], &out[8]);
-}
-
 static INLINE void store_buffer_16bit_to_16bit_w16_avx2(const __m256i *const in,
                                                         int16_t *out,
                                                         const int stride,
@@ -196,12 +116,6 @@ static INLINE void store_buffer_16bit_to_32bit_w16_avx2(const __m256i *const in,
   store_buffer_16bit_to_16bit_w16_avx2(in, out, stride, out_size);
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 }
-
-#define PAIR256_SET_EPI16(a, b)                                            \
-  _mm256_set_epi16((int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a))
 
 static INLINE __m256i mult256_round_shift(const __m256i *pin0,
                                           const __m256i *pin1,
@@ -245,22 +159,34 @@ static VPX_FORCE_INLINE void fdct16x16_1D_avx2(__m256i *input, __m256i *output,
   __m256i step3[8];
 
   const __m256i k__cospi_p16_p16 = _mm256_set1_epi16(cospi_16_64);
-  const __m256i k__cospi_p16_m16 = PAIR256_SET_EPI16(cospi_16_64, -cospi_16_64);
-  const __m256i k__cospi_p24_p08 = PAIR256_SET_EPI16(cospi_24_64, cospi_8_64);
-  const __m256i k__cospi_p08_m24 = PAIR256_SET_EPI16(cospi_8_64, -cospi_24_64);
-  const __m256i k__cospi_m08_p24 = PAIR256_SET_EPI16(-cospi_8_64, cospi_24_64);
-  const __m256i k__cospi_p28_p04 = PAIR256_SET_EPI16(cospi_28_64, cospi_4_64);
-  const __m256i k__cospi_m04_p28 = PAIR256_SET_EPI16(-cospi_4_64, cospi_28_64);
-  const __m256i k__cospi_p12_p20 = PAIR256_SET_EPI16(cospi_12_64, cospi_20_64);
-  const __m256i k__cospi_m20_p12 = PAIR256_SET_EPI16(-cospi_20_64, cospi_12_64);
-  const __m256i k__cospi_p30_p02 = PAIR256_SET_EPI16(cospi_30_64, cospi_2_64);
-  const __m256i k__cospi_p14_p18 = PAIR256_SET_EPI16(cospi_14_64, cospi_18_64);
-  const __m256i k__cospi_m02_p30 = PAIR256_SET_EPI16(-cospi_2_64, cospi_30_64);
-  const __m256i k__cospi_m18_p14 = PAIR256_SET_EPI16(-cospi_18_64, cospi_14_64);
-  const __m256i k__cospi_p22_p10 = PAIR256_SET_EPI16(cospi_22_64, cospi_10_64);
-  const __m256i k__cospi_p06_p26 = PAIR256_SET_EPI16(cospi_6_64, cospi_26_64);
-  const __m256i k__cospi_m10_p22 = PAIR256_SET_EPI16(-cospi_10_64, cospi_22_64);
-  const __m256i k__cospi_m26_p06 = PAIR256_SET_EPI16(-cospi_26_64, cospi_6_64);
+  const __m256i k__cospi_p16_m16 =
+      pair_set_epi16_avx2(cospi_16_64, -cospi_16_64);
+  const __m256i k__cospi_p24_p08 = pair_set_epi16_avx2(cospi_24_64, cospi_8_64);
+  const __m256i k__cospi_p08_m24 =
+      pair_set_epi16_avx2(cospi_8_64, -cospi_24_64);
+  const __m256i k__cospi_m08_p24 =
+      pair_set_epi16_avx2(-cospi_8_64, cospi_24_64);
+  const __m256i k__cospi_p28_p04 = pair_set_epi16_avx2(cospi_28_64, cospi_4_64);
+  const __m256i k__cospi_m04_p28 =
+      pair_set_epi16_avx2(-cospi_4_64, cospi_28_64);
+  const __m256i k__cospi_p12_p20 =
+      pair_set_epi16_avx2(cospi_12_64, cospi_20_64);
+  const __m256i k__cospi_m20_p12 =
+      pair_set_epi16_avx2(-cospi_20_64, cospi_12_64);
+  const __m256i k__cospi_p30_p02 = pair_set_epi16_avx2(cospi_30_64, cospi_2_64);
+  const __m256i k__cospi_p14_p18 =
+      pair_set_epi16_avx2(cospi_14_64, cospi_18_64);
+  const __m256i k__cospi_m02_p30 =
+      pair_set_epi16_avx2(-cospi_2_64, cospi_30_64);
+  const __m256i k__cospi_m18_p14 =
+      pair_set_epi16_avx2(-cospi_18_64, cospi_14_64);
+  const __m256i k__cospi_p22_p10 =
+      pair_set_epi16_avx2(cospi_22_64, cospi_10_64);
+  const __m256i k__cospi_p06_p26 = pair_set_epi16_avx2(cospi_6_64, cospi_26_64);
+  const __m256i k__cospi_m10_p22 =
+      pair_set_epi16_avx2(-cospi_10_64, cospi_22_64);
+  const __m256i k__cospi_m26_p06 =
+      pair_set_epi16_avx2(-cospi_26_64, cospi_6_64);
   const __m256i k__DCT_CONST_ROUNDING = _mm256_set1_epi32(DCT_CONST_ROUNDING);
 
   // Calculate input for the first 8 results.
@@ -557,16 +483,6 @@ static INLINE void store_fdct32_row_tran_low_avx2(__m256i tr, tran_low_t *curr,
 #undef DCT_HIGH_BIT_DEPTH
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 
-static INLINE __m256i pack_pair2_epi16(int16_t lo0, int16_t lo1, int16_t hi0,
-                                       int16_t hi1) {
-  return _mm256_setr_epi16(lo0, lo1, lo0, lo1, lo0, lo1, lo0, lo1, hi0, hi1,
-                           hi0, hi1, hi0, hi1, hi0, hi1);
-}
-
-static INLINE __m256i pack_m128i_avx2(const __m128i lo, const __m128i hi) {
-  return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-}
-
 static INLINE void fdct8_butterfly2_avx2(const __m256i a, const __m256i b,
                                          const __m256i *c0, const __m256i *c1,
                                          const __m256i *rnd, __m256i *out0,
@@ -591,13 +507,13 @@ static INLINE void fdct8_butterfly2_avx2(const __m256i a, const __m256i b,
 static INLINE void fdct8x8_1d_avx2(const __m256i *in, int pass, __m256i *out) {
   const __m256i k2Cospi16 = _mm256_set1_epi16((int16_t)(2 * cospi_16_64));
   const __m256i kCos0 =
-      pack_pair2_epi16(cospi_16_64, cospi_16_64, cospi_24_64, cospi_8_64);
-  const __m256i kCos1 =
-      pack_pair2_epi16(cospi_16_64, -cospi_16_64, -cospi_8_64, cospi_24_64);
+      pack_pair2_epi16_avx2(cospi_16_64, cospi_16_64, cospi_24_64, cospi_8_64);
+  const __m256i kCos1 = pack_pair2_epi16_avx2(cospi_16_64, -cospi_16_64,
+                                              -cospi_8_64, cospi_24_64);
   const __m256i kCos2 =
-      pack_pair2_epi16(cospi_28_64, cospi_4_64, cospi_12_64, cospi_20_64);
-  const __m256i kCos3 =
-      pack_pair2_epi16(-cospi_4_64, cospi_28_64, -cospi_20_64, cospi_12_64);
+      pack_pair2_epi16_avx2(cospi_28_64, cospi_4_64, cospi_12_64, cospi_20_64);
+  const __m256i kCos3 = pack_pair2_epi16_avx2(-cospi_4_64, cospi_28_64,
+                                              -cospi_20_64, cospi_12_64);
   const __m256i kRnd = _mm256_set1_epi32(DCT_CONST_ROUNDING);
 
   __m256i s01 = _mm256_add_epi16(in[0], in[1]);
@@ -634,20 +550,6 @@ static INLINE void fdct8x8_1d_avx2(const __m256i *in, int pass, __m256i *out) {
   out[1] = y15;                                        // [r1 | r5]
   out[2] = _mm256_permute2x128_si256(y02, y46, 0x31);  // [r2 | r6]
   out[3] = _mm256_permute2x128_si256(y73, y73, 0x01);  // [r3 | r7]
-}
-
-// Transposes in[0..3] = { [r0|r4], [r1|r5], [r2|r6], [r3|r7] } into
-// 64-bit-paired columns b[0..3] where permute4x64(b[k], 0xD8) =
-// [c_{2k}|c_{2k+1}].
-static INLINE void transpose_8x8_half_avx2(const __m256i *in, __m256i *b) {
-  const __m256i a0 = _mm256_unpacklo_epi16(in[0], in[1]);
-  const __m256i a1 = _mm256_unpackhi_epi16(in[0], in[1]);
-  const __m256i a2 = _mm256_unpacklo_epi16(in[2], in[3]);
-  const __m256i a3 = _mm256_unpackhi_epi16(in[2], in[3]);
-  b[0] = _mm256_unpacklo_epi32(a0, a2);
-  b[1] = _mm256_unpackhi_epi32(a0, a2);
-  b[2] = _mm256_unpacklo_epi32(a1, a3);
-  b[3] = _mm256_unpackhi_epi32(a1, a3);
 }
 
 static INLINE void store_fdct8_pair_avx2(__m256i pair, tran_low_t *out) {

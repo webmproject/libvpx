@@ -515,6 +515,7 @@ DSP_SRCS-$(HAVE_VSX)  += ppc/bitdepth_conversion_vsx.h
 # X86 utilities
 DSP_SRCS-$(HAVE_SSE2) += x86/mem_sse2.h
 DSP_SRCS-$(HAVE_SSE2) += x86/transpose_sse2.h
+DSP_SRCS-$(HAVE_AVX2) += x86/transpose_avx2.h
 
 # LSX utilities
 DSP_SRCS-$(HAVE_LSX)  += loongarch/bitdepth_conversion_lsx.h

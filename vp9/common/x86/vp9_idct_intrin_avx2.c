@@ -16,16 +16,11 @@
 #include "vp9/common/vp9_enums.h"
 #include "vpx/vpx_integer.h"
 #include "vpx_dsp/inv_txfm.h"
+#include "vpx_dsp/x86/transpose_avx2.h"
+#include "vpx_dsp/x86/txfm_common_avx2.h"
 #include "vpx_ports/compiler_attributes.h"
 
 #if !CONFIG_EMULATE_HARDWARE
-#include "vpx_dsp/x86/txfm_common_avx2.h"
-static INLINE __m256i pair_set_epi16_avx2(int a, int b) {
-  const uint32_t pair =
-      ((uint32_t)(uint16_t)(int16_t)b << 16) | (uint16_t)(int16_t)a;
-  return _mm256_set1_epi32((int32_t)pair);
-}
-
 static INLINE __m256i idct_madd_round_shift_avx2(__m256i in, __m256i cospi) {
   const __m256i round = _mm256_set1_epi32(DCT_CONST_ROUNDING);
   return _mm256_srai_epi32(
@@ -68,37 +63,6 @@ static INLINE void iadst16_dual_madd_avx2(const __m256i *a0, const __m256i *a1,
       _mm256_add_epi32(_mm256_sub_epi32(ahi, bhi), round), DCT_CONST_BITS);
   *sum = _mm256_packs_epi32(slo, shi);
   *diff = _mm256_packs_epi32(dlo, dhi);
-}
-
-// Keep transpose non-inlined to share one copy across pass 1 and pass 2.
-static VPX_NOINLINE void transpose_16bit_16x16_avx2(__m256i *io) {
-  __m256i t[16], u[16];
-  int i;
-  for (i = 0; i < 8; ++i) {
-    t[2 * i] = _mm256_unpacklo_epi16(io[2 * i], io[2 * i + 1]);
-    t[2 * i + 1] = _mm256_unpackhi_epi16(io[2 * i], io[2 * i + 1]);
-  }
-  for (i = 0; i < 4; ++i) {
-    u[4 * i] = _mm256_unpacklo_epi32(t[4 * i], t[4 * i + 2]);
-    u[4 * i + 1] = _mm256_unpackhi_epi32(t[4 * i], t[4 * i + 2]);
-    u[4 * i + 2] = _mm256_unpacklo_epi32(t[4 * i + 1], t[4 * i + 3]);
-    u[4 * i + 3] = _mm256_unpackhi_epi32(t[4 * i + 1], t[4 * i + 3]);
-  }
-  for (i = 0; i < 2; ++i) {
-    const int b = 8 * i;
-    t[b + 0] = _mm256_unpacklo_epi64(u[b + 0], u[b + 4]);
-    t[b + 1] = _mm256_unpackhi_epi64(u[b + 0], u[b + 4]);
-    t[b + 2] = _mm256_unpacklo_epi64(u[b + 1], u[b + 5]);
-    t[b + 3] = _mm256_unpackhi_epi64(u[b + 1], u[b + 5]);
-    t[b + 4] = _mm256_unpacklo_epi64(u[b + 2], u[b + 6]);
-    t[b + 5] = _mm256_unpackhi_epi64(u[b + 2], u[b + 6]);
-    t[b + 6] = _mm256_unpacklo_epi64(u[b + 3], u[b + 7]);
-    t[b + 7] = _mm256_unpackhi_epi64(u[b + 3], u[b + 7]);
-  }
-  for (i = 0; i < 8; ++i) {
-    io[i] = _mm256_permute2x128_si256(t[i], t[i + 8], 0x20);
-    io[i + 8] = _mm256_permute2x128_si256(t[i], t[i + 8], 0x31);
-  }
 }
 
 // Keep 1D transforms non-inlined so ADST_DCT/DCT_ADST/ADST_ADST share code.
@@ -350,13 +314,13 @@ void vp9_iht16x16_256_add_avx2(const tran_low_t *input, uint8_t *dest,
 #endif  // CONFIG_VP9_HIGHBITDEPTH
   }
 
-  transpose_16bit_16x16_avx2(io);
+  transpose_16bit_16x16_avx2(io, io);
   if (tx_type == DCT_ADST || tx_type == ADST_ADST) {
     iadst16_16col_avx2(io);
   } else {
     idct16_16col_avx2(io);
   }
-  transpose_16bit_16x16_avx2(io);
+  transpose_16bit_16x16_avx2(io, io);
   if (tx_type == ADST_DCT || tx_type == ADST_ADST) {
     iadst16_16col_avx2(io);
   } else {

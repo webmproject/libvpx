@@ -12,13 +12,8 @@
 
 #include "./vpx_dsp_rtcd.h"
 #include "vpx_dsp/txfm_common.h"
+#include "vpx_dsp/x86/txfm_common_avx2.h"
 #include "vpx_ports/compiler_attributes.h"
-
-#define pair256_set_epi16(a, b)                                            \
-  _mm256_set_epi16((int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a), \
-                   (int16_t)(b), (int16_t)(a), (int16_t)(b), (int16_t)(a))
 
 #define pair256_set_epi32(a, b)                                                \
   _mm256_set_epi32((int)(b), (int)(a), (int)(b), (int)(a), (int)(b), (int)(a), \
@@ -95,41 +90,73 @@ void FDCT32x32_2D_AVX2(const int16_t *input, tran_low_t *output_org,
   //    by constructing the 32 bit constant corresponding to that pair.
   const __m256i k__cospi_p16_p16 = _mm256_set1_epi16(cospi_16_64);
   const __m256i k__cospi_p16_m16 =
-      pair256_set_epi16(+cospi_16_64, -cospi_16_64);
-  const __m256i k__cospi_m08_p24 = pair256_set_epi16(-cospi_8_64, cospi_24_64);
-  const __m256i k__cospi_m24_m08 = pair256_set_epi16(-cospi_24_64, -cospi_8_64);
-  const __m256i k__cospi_p24_p08 = pair256_set_epi16(+cospi_24_64, cospi_8_64);
-  const __m256i k__cospi_p12_p20 = pair256_set_epi16(+cospi_12_64, cospi_20_64);
-  const __m256i k__cospi_m20_p12 = pair256_set_epi16(-cospi_20_64, cospi_12_64);
-  const __m256i k__cospi_m04_p28 = pair256_set_epi16(-cospi_4_64, cospi_28_64);
-  const __m256i k__cospi_p28_p04 = pair256_set_epi16(+cospi_28_64, cospi_4_64);
-  const __m256i k__cospi_m28_m04 = pair256_set_epi16(-cospi_28_64, -cospi_4_64);
+      pair_set_epi16_avx2(+cospi_16_64, -cospi_16_64);
+  const __m256i k__cospi_m08_p24 =
+      pair_set_epi16_avx2(-cospi_8_64, cospi_24_64);
+  const __m256i k__cospi_m24_m08 =
+      pair_set_epi16_avx2(-cospi_24_64, -cospi_8_64);
+  const __m256i k__cospi_p24_p08 =
+      pair_set_epi16_avx2(+cospi_24_64, cospi_8_64);
+  const __m256i k__cospi_p12_p20 =
+      pair_set_epi16_avx2(+cospi_12_64, cospi_20_64);
+  const __m256i k__cospi_m20_p12 =
+      pair_set_epi16_avx2(-cospi_20_64, cospi_12_64);
+  const __m256i k__cospi_m04_p28 =
+      pair_set_epi16_avx2(-cospi_4_64, cospi_28_64);
+  const __m256i k__cospi_p28_p04 =
+      pair_set_epi16_avx2(+cospi_28_64, cospi_4_64);
+  const __m256i k__cospi_m28_m04 =
+      pair_set_epi16_avx2(-cospi_28_64, -cospi_4_64);
   const __m256i k__cospi_m12_m20 =
-      pair256_set_epi16(-cospi_12_64, -cospi_20_64);
-  const __m256i k__cospi_p30_p02 = pair256_set_epi16(+cospi_30_64, cospi_2_64);
-  const __m256i k__cospi_p14_p18 = pair256_set_epi16(+cospi_14_64, cospi_18_64);
-  const __m256i k__cospi_p22_p10 = pair256_set_epi16(+cospi_22_64, cospi_10_64);
-  const __m256i k__cospi_p06_p26 = pair256_set_epi16(+cospi_6_64, cospi_26_64);
-  const __m256i k__cospi_m26_p06 = pair256_set_epi16(-cospi_26_64, cospi_6_64);
-  const __m256i k__cospi_m10_p22 = pair256_set_epi16(-cospi_10_64, cospi_22_64);
-  const __m256i k__cospi_m18_p14 = pair256_set_epi16(-cospi_18_64, cospi_14_64);
-  const __m256i k__cospi_m02_p30 = pair256_set_epi16(-cospi_2_64, cospi_30_64);
-  const __m256i k__cospi_p31_p01 = pair256_set_epi16(+cospi_31_64, cospi_1_64);
-  const __m256i k__cospi_p15_p17 = pair256_set_epi16(+cospi_15_64, cospi_17_64);
-  const __m256i k__cospi_p23_p09 = pair256_set_epi16(+cospi_23_64, cospi_9_64);
-  const __m256i k__cospi_p07_p25 = pair256_set_epi16(+cospi_7_64, cospi_25_64);
-  const __m256i k__cospi_m25_p07 = pair256_set_epi16(-cospi_25_64, cospi_7_64);
-  const __m256i k__cospi_m09_p23 = pair256_set_epi16(-cospi_9_64, cospi_23_64);
-  const __m256i k__cospi_m17_p15 = pair256_set_epi16(-cospi_17_64, cospi_15_64);
-  const __m256i k__cospi_m01_p31 = pair256_set_epi16(-cospi_1_64, cospi_31_64);
-  const __m256i k__cospi_p27_p05 = pair256_set_epi16(+cospi_27_64, cospi_5_64);
-  const __m256i k__cospi_p11_p21 = pair256_set_epi16(+cospi_11_64, cospi_21_64);
-  const __m256i k__cospi_p19_p13 = pair256_set_epi16(+cospi_19_64, cospi_13_64);
-  const __m256i k__cospi_p03_p29 = pair256_set_epi16(+cospi_3_64, cospi_29_64);
-  const __m256i k__cospi_m29_p03 = pair256_set_epi16(-cospi_29_64, cospi_3_64);
-  const __m256i k__cospi_m13_p19 = pair256_set_epi16(-cospi_13_64, cospi_19_64);
-  const __m256i k__cospi_m21_p11 = pair256_set_epi16(-cospi_21_64, cospi_11_64);
-  const __m256i k__cospi_m05_p27 = pair256_set_epi16(-cospi_5_64, cospi_27_64);
+      pair_set_epi16_avx2(-cospi_12_64, -cospi_20_64);
+  const __m256i k__cospi_p30_p02 =
+      pair_set_epi16_avx2(+cospi_30_64, cospi_2_64);
+  const __m256i k__cospi_p14_p18 =
+      pair_set_epi16_avx2(+cospi_14_64, cospi_18_64);
+  const __m256i k__cospi_p22_p10 =
+      pair_set_epi16_avx2(+cospi_22_64, cospi_10_64);
+  const __m256i k__cospi_p06_p26 =
+      pair_set_epi16_avx2(+cospi_6_64, cospi_26_64);
+  const __m256i k__cospi_m26_p06 =
+      pair_set_epi16_avx2(-cospi_26_64, cospi_6_64);
+  const __m256i k__cospi_m10_p22 =
+      pair_set_epi16_avx2(-cospi_10_64, cospi_22_64);
+  const __m256i k__cospi_m18_p14 =
+      pair_set_epi16_avx2(-cospi_18_64, cospi_14_64);
+  const __m256i k__cospi_m02_p30 =
+      pair_set_epi16_avx2(-cospi_2_64, cospi_30_64);
+  const __m256i k__cospi_p31_p01 =
+      pair_set_epi16_avx2(+cospi_31_64, cospi_1_64);
+  const __m256i k__cospi_p15_p17 =
+      pair_set_epi16_avx2(+cospi_15_64, cospi_17_64);
+  const __m256i k__cospi_p23_p09 =
+      pair_set_epi16_avx2(+cospi_23_64, cospi_9_64);
+  const __m256i k__cospi_p07_p25 =
+      pair_set_epi16_avx2(+cospi_7_64, cospi_25_64);
+  const __m256i k__cospi_m25_p07 =
+      pair_set_epi16_avx2(-cospi_25_64, cospi_7_64);
+  const __m256i k__cospi_m09_p23 =
+      pair_set_epi16_avx2(-cospi_9_64, cospi_23_64);
+  const __m256i k__cospi_m17_p15 =
+      pair_set_epi16_avx2(-cospi_17_64, cospi_15_64);
+  const __m256i k__cospi_m01_p31 =
+      pair_set_epi16_avx2(-cospi_1_64, cospi_31_64);
+  const __m256i k__cospi_p27_p05 =
+      pair_set_epi16_avx2(+cospi_27_64, cospi_5_64);
+  const __m256i k__cospi_p11_p21 =
+      pair_set_epi16_avx2(+cospi_11_64, cospi_21_64);
+  const __m256i k__cospi_p19_p13 =
+      pair_set_epi16_avx2(+cospi_19_64, cospi_13_64);
+  const __m256i k__cospi_p03_p29 =
+      pair_set_epi16_avx2(+cospi_3_64, cospi_29_64);
+  const __m256i k__cospi_m29_p03 =
+      pair_set_epi16_avx2(-cospi_29_64, cospi_3_64);
+  const __m256i k__cospi_m13_p19 =
+      pair_set_epi16_avx2(-cospi_13_64, cospi_19_64);
+  const __m256i k__cospi_m21_p11 =
+      pair_set_epi16_avx2(-cospi_21_64, cospi_11_64);
+  const __m256i k__cospi_m05_p27 =
+      pair_set_epi16_avx2(-cospi_5_64, cospi_27_64);
   const __m256i k__DCT_CONST_ROUNDING = _mm256_set1_epi32(DCT_CONST_ROUNDING);
   const __m256i kZero = _mm256_setzero_si256();
   const __m256i kOne = _mm256_set1_epi16(1);
@@ -1420,7 +1447,7 @@ void FDCT32x32_2D_AVX2(const int16_t *input, tran_low_t *output_org,
         __m256i lstep1[64], lstep2[64], lstep3[64];
         __m256i u[32], v[32], sign[16];
         const __m256i K32One = _mm256_set_epi32(1, 1, 1, 1, 1, 1, 1, 1);
-        const __m256i k__pOne_mOne = pair256_set_epi16(1, -1);
+        const __m256i k__pOne_mOne = pair_set_epi16_avx2(1, -1);
         // start using 32-bit operations
         // stage 3
         {

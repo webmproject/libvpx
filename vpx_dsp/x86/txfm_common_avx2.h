@@ -11,9 +11,15 @@
 #ifndef VPX_VPX_DSP_X86_TXFM_COMMON_AVX2_H_
 #define VPX_VPX_DSP_X86_TXFM_COMMON_AVX2_H_
 
-#include <immintrin.h>
+#include <immintrin.h>  // AVX2
 
 #include "vpx_dsp/txfm_common.h"
+
+static INLINE __m256i pair_set_epi16_avx2(int a, int b) {
+  const uint32_t pair =
+      ((uint32_t)(uint16_t)(int16_t)b << 16) | (uint16_t)(int16_t)a;
+  return _mm256_set1_epi32((int32_t)pair);
+}
 
 static INLINE __m256i pack_m128i_avx2(const __m128i lo, const __m128i hi) {
   return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
