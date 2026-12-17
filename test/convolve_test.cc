@@ -2231,6 +2231,70 @@ TEST(AVX2_ConvolveTest, HighbdOddHeights) {
     }
   }
 }
+
+TEST(AVX2_ConvolveTest, HighbdUnalignedDstAndSmallOddHeights) {
+  ::libvpx_test::ACMRandom prng(::libvpx_test::ACMRandom::DeterministicSeed());
+  constexpr int src_stride = 131, dst_stride = 67;
+  constexpr size_t kSrcSize = 32 * src_stride, kDstSize = 16 * dst_stride;
+  std::vector<uint16_t> src_buf(kSrcSize), dst_init_buf(kDstSize),
+      ref_buf(kDstSize), avx2_buf(kDstSize);
+  const uint16_t *const src = src_buf.data() + 8 * src_stride + 9;
+  using HighbdConvolveFunc =
+      void (*)(const uint16_t *src, ptrdiff_t src_stride, uint16_t *dst,
+               ptrdiff_t dst_stride, const InterpKernel *filter, int x0_q4,
+               int x_step_q4, int y0_q4, int y_step_q4, int w, int h, int bd);
+  const struct {
+    HighbdConvolveFunc ref;
+    HighbdConvolveFunc avx2;
+    int fx;
+    int fy;
+  } kOps[] = {
+    { vpx_highbd_convolve8_horiz_c, vpx_highbd_convolve8_horiz_avx2, 1, 0 },
+    { vpx_highbd_convolve8_horiz_c, vpx_highbd_convolve8_horiz_avx2, 8, 0 },
+    { vpx_highbd_convolve8_avg_horiz_c, vpx_highbd_convolve8_avg_horiz_avx2, 7,
+      0 },
+    { vpx_highbd_convolve8_vert_c, vpx_highbd_convolve8_vert_avx2, 0, 3 },
+    { vpx_highbd_convolve8_avg_vert_c, vpx_highbd_convolve8_avg_vert_avx2, 0,
+      3 },
+    { vpx_highbd_convolve8_c, vpx_highbd_convolve8_avx2, 5, 3 },
+    { vpx_highbd_convolve8_avg_c, vpx_highbd_convolve8_avg_avx2, 5, 3 },
+  };
+
+  for (int bd : { 8, 10, 12 }) {
+    const uint16_t mask = static_cast<uint16_t>((1U << bd) - 1U);
+    for (size_t i = 0; i < kSrcSize; ++i) {
+      src_buf[i] = (i & 1) ? mask : (prng.Rand16() & mask);
+    }
+    for (size_t i = 0; i < kDstSize; ++i) {
+      dst_init_buf[i] = prng.Rand16() & mask;
+    }
+    for (int w : { 4, 8, 16, 32, 64 }) {
+      for (int h : { 1, 2, 3, 4, 5 }) {
+        for (int bank : { EIGHTTAP, EIGHTTAP_SMOOTH, EIGHTTAP_SHARP }) {
+          const InterpKernel *filters =
+              vp9_filter_kernels[static_cast<INTERP_FILTER>(bank)];
+          for (size_t op = 0; op < sizeof(kOps) / sizeof(kOps[0]); ++op) {
+            memcpy(ref_buf.data(), dst_init_buf.data(),
+                   kDstSize * sizeof(uint16_t));
+            memcpy(avx2_buf.data(), dst_init_buf.data(),
+                   kDstSize * sizeof(uint16_t));
+            kOps[op].ref(src, src_stride, ref_buf.data() + 4 * dst_stride + 1,
+                         dst_stride, filters, kOps[op].fx, 16, kOps[op].fy, 16,
+                         w, h, bd);
+            ASM_REGISTER_STATE_CHECK(kOps[op].avx2(
+                src, src_stride, avx2_buf.data() + 4 * dst_stride + 1,
+                dst_stride, filters, kOps[op].fx, 16, kOps[op].fy, 16, w, h,
+                bd));
+            EXPECT_EQ(0, memcmp(ref_buf.data(), avx2_buf.data(),
+                                kDstSize * sizeof(uint16_t)))
+                << "bd=" << bd << " op=" << op << " bank=" << bank << " w=" << w
+                << " h=" << h;
+          }
+        }
+      }
+    }
+  }
+}
 #endif  // CONFIG_VP9_HIGHBITDEPTH
 
 #if !CONFIG_REALTIME_ONLY && CONFIG_VP9_ENCODER
