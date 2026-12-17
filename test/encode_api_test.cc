@@ -7061,6 +7061,88 @@ TEST(EncodeAPI, Vp9SvcScaleSubsamplingSwitch) {
     }
   }
 }
+
+// Bug: 598004678.
+// Verify multi-spatial-layer SVC with max g_lag_in_frames (25) does not write
+// past rc->avg_source_sad[MAX_LAG_BUFFERS] in vp9_scene_detection_onepass().
+TEST(EncodeAPI, Vp9SvcLagInFramesSceneDetection) {
+  constexpr unsigned int kWidth = 320;
+  constexpr unsigned int kHeight = 240;
+  constexpr int kNumFrames = 60;
+  constexpr unsigned int kMaxLagFrames = 25;
+
+  struct Case {
+    vpx_rc_mode rc_mode;
+    unsigned int num_spatial_layers;
+  };
+  const Case cases[] = {
+    { VPX_VBR, 2 },
+    { VPX_CBR, 2 },
+    { VPX_VBR, 3 },
+  };
+
+  std::unique_ptr<vpx_image_t, decltype(&vpx_img_free)> raw(
+      vpx_img_alloc(nullptr, VPX_IMG_FMT_I420, kWidth, kHeight, 1),
+      vpx_img_free);
+  ASSERT_NE(raw, nullptr);
+
+  for (const Case &c : cases) {
+    vpx_codec_enc_cfg_t cfg;
+    ASSERT_EQ(vpx_codec_enc_config_default(vpx_codec_vp9_cx(), &cfg, 0),
+              VPX_CODEC_OK);
+    cfg.g_w = kWidth;
+    cfg.g_h = kHeight;
+    cfg.g_lag_in_frames = kMaxLagFrames;
+    cfg.rc_end_usage = c.rc_mode;
+    cfg.rc_target_bitrate = 500;
+    cfg.ss_number_layers = c.num_spatial_layers;
+    for (unsigned int sl = 0; sl < c.num_spatial_layers; ++sl) {
+      const unsigned int br = 250 * (sl + 1);
+      cfg.ss_target_bitrate[sl] = br;
+      cfg.layer_target_bitrate[sl] = br;
+    }
+
+    vpx_codec_ctx_t enc = {};
+    ASSERT_EQ(vpx_codec_enc_init(&enc, vpx_codec_vp9_cx(), &cfg, 0),
+              VPX_CODEC_OK);
+    std::unique_ptr<vpx_codec_ctx_t, decltype(&vpx_codec_destroy)> enc_guard(
+        &enc, vpx_codec_destroy);
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC, 1), VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_CPUUSED, 5), VPX_CODEC_OK);
+
+    int encoded_packets = 0;
+    auto drain_packets = [&]() {
+      vpx_codec_iter_t iter = nullptr;
+      const vpx_codec_cx_pkt_t *pkt = nullptr;
+      bool got_packet = false;
+      while ((pkt = vpx_codec_get_cx_data(&enc, &iter)) != nullptr) {
+        if (pkt->kind == VPX_CODEC_CX_FRAME_PKT) {
+          ++encoded_packets;
+          got_packet = true;
+        }
+      }
+      return got_packet;
+    };
+
+    for (int i = 0; i < kNumFrames; ++i) {
+      const unsigned int shift = (i >= 40) ? 128 : 0;
+      for (unsigned int j = 0; j < kWidth * kHeight * 3 / 2; ++j) {
+        raw->img_data[j] = static_cast<unsigned char>(j * 7 + i * 3 + shift);
+      }
+      ASSERT_EQ(vpx_codec_encode(&enc, raw.get(), i, 1, 0, VPX_DL_REALTIME),
+                VPX_CODEC_OK);
+      drain_packets();
+    }
+
+    // Flush buffered lookahead frames.
+    do {
+      ASSERT_EQ(vpx_codec_encode(&enc, nullptr, -1, 1, 0, VPX_DL_REALTIME),
+                VPX_CODEC_OK);
+    } while (drain_packets());
+
+    EXPECT_EQ(encoded_packets, kNumFrames);
+  }
+}
 #endif  // CONFIG_VP9_ENCODER
 
 }  // namespace

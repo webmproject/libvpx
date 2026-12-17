@@ -3098,6 +3098,12 @@ void vp9_scene_detection_onepass(VP9_COMP *cpi) {
     uint32_t min_thresh = 20000;  // ~5 * 64 * 64
     float thresh = 8.0f;
     uint32_t thresh_key = 140000;
+    // vp9_svc_lookahead_pop() removes the current frame from the lookahead
+    // buffer only on the highest spatial layer, so lower layers still see the
+    // current frame at lookahead index 0.
+    const int lookahead_has_current =
+        (cpi->use_svc || cpi->svc.set_intra_only_frame) &&
+        cpi->svc.spatial_layer_id != cpi->svc.number_spatial_layers - 1;
     if (cpi->oxcf.speed <= 5) thresh_key = 240000;
     if (cpi->oxcf.content != VP9E_CONTENT_SCREEN) min_thresh = 65000;
     if (cpi->oxcf.rc_mode == VPX_VBR) thresh = 2.1f;
@@ -3147,7 +3153,9 @@ void vp9_scene_detection_onepass(VP9_COMP *cpi) {
            frames[frame]->y_height == frames[frame + 1]->y_height)) {
         int sbi_row, sbi_col;
         const int lagframe_idx =
-            (cpi->oxcf.lag_in_frames == 0) ? 0 : start_frame - frame + 1;
+            (cpi->oxcf.lag_in_frames == 0)
+                ? 0
+                : start_frame - frame + 1 - lookahead_has_current;
         const BLOCK_SIZE bsize = BLOCK_64X64;
         // Loop over sub-sample of frame, compute average sad over 64x64 blocks.
         uint64_t avg_sad = 0;
@@ -3200,6 +3208,7 @@ void vp9_scene_detection_onepass(VP9_COMP *cpi) {
           if (avg_sad > 0 || cpi->oxcf.rc_mode == VPX_CBR)
             rc->avg_source_sad[0] = (3 * rc->avg_source_sad[0] + avg_sad) >> 2;
         } else {
+          assert(lagframe_idx > 0 && lagframe_idx < MAX_LAG_BUFFERS);
           rc->avg_source_sad[lagframe_idx] = avg_sad;
         }
         if (num_zero_temp_sad < (3 * num_samples >> 2))
