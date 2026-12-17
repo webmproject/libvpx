@@ -4773,6 +4773,311 @@ TEST(EncodeAPI, VP9DenoiserResolutionChange) {
 
   ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
 }
+
+void FillNoisyOrFlatImage(vpx_image_t *img, bool noise,
+                          libvpx_test::ACMRandom *rng) {
+  const int w = static_cast<int>(img->d_w);
+  const int h = static_cast<int>(img->d_h);
+  memset(img->planes[VPX_PLANE_Y], 128,
+         static_cast<size_t>(img->stride[VPX_PLANE_Y]) * h);
+  memset(img->planes[VPX_PLANE_U], 128,
+         static_cast<size_t>(img->stride[VPX_PLANE_U]) * (h / 2));
+  memset(img->planes[VPX_PLANE_V], 128,
+         static_cast<size_t>(img->stride[VPX_PLANE_V]) * (h / 2));
+  if (!noise) return;
+  for (int y = 0; y < h; y += 8) {
+    uint8_t *const row =
+        img->planes[VPX_PLANE_Y] +
+        static_cast<size_t>(y) * static_cast<size_t>(img->stride[VPX_PLANE_Y]);
+    for (int x = 0; x < w; x += 8) {
+      const int val = 16 + static_cast<int>(rng->RandRange(140));
+      memset(row + x, val, static_cast<size_t>((x + 8 <= w) ? 8 : (w - x)));
+    }
+    for (int r = 1; r < 8 && y + r < h; ++r) {
+      memcpy(row + static_cast<size_t>(r) *
+                       static_cast<size_t>(img->stride[VPX_PLANE_Y]),
+             row, static_cast<size_t>(w));
+    }
+  }
+}
+
+void CountNonEmptyPktCallback(vpx_codec_cx_pkt_t *pkt, void *user_priv) {
+  if (pkt->kind == VPX_CODEC_CX_FRAME_PKT && pkt->data.frame.sz > 0) {
+    ++(*reinterpret_cast<int *>(user_priv));
+  }
+}
+
+void SetVp9SvcBitrates(vpx_codec_enc_cfg_t *cfg,
+                       const unsigned int (&bitrates)[3]) {
+  cfg->rc_target_bitrate = bitrates[0] + bitrates[1] + bitrates[2];
+  for (int s = 0; s < 3; ++s) {
+    cfg->ss_target_bitrate[s] = bitrates[s];
+    if (cfg->ts_number_layers == 3) {
+      cfg->layer_target_bitrate[s * 3 + 0] = bitrates[s] * 54 / 100;
+      cfg->layer_target_bitrate[s * 3 + 1] = bitrates[s] * 74 / 100;
+      cfg->layer_target_bitrate[s * 3 + 2] = bitrates[s];
+    } else {
+      cfg->layer_target_bitrate[s] = bitrates[s];
+    }
+  }
+}
+
+struct Vp9SvcDenoiserConfig {
+  int width;
+  int height;
+  unsigned int ts_number_layers;
+  int temporal_layering_mode;
+  unsigned int dropframe_thresh;
+  unsigned int resize_allowed;
+  unsigned int bitrates[3];
+  int scale_den[3];
+  int noise_sensitivity;
+};
+
+void InitVp9SvcDenoiserEncoder(const Vp9SvcDenoiserConfig &opt,
+                               vpx_codec_enc_cfg_t *cfg, vpx_codec_ctx_t *enc) {
+  vpx_codec_iface_t *const iface = vpx_codec_vp9_cx();
+  ASSERT_EQ(vpx_codec_enc_config_default(iface, cfg, 0), VPX_CODEC_OK);
+  cfg->g_w = opt.width;
+  cfg->g_h = opt.height;
+  cfg->g_timebase.num = 1;
+  cfg->g_timebase.den = 90000;
+  cfg->g_threads = 1;
+  cfg->g_lag_in_frames = 0;
+  cfg->g_pass = VPX_RC_ONE_PASS;
+  cfg->rc_end_usage = VPX_CBR;
+  cfg->rc_dropframe_thresh = opt.dropframe_thresh;
+  cfg->rc_resize_allowed = opt.resize_allowed;
+  cfg->rc_min_quantizer = 2;
+  cfg->rc_max_quantizer = 52;
+  cfg->kf_mode = VPX_KF_DISABLED;
+  cfg->ss_number_layers = 3;
+  cfg->ts_number_layers = opt.ts_number_layers;
+  cfg->temporal_layering_mode = opt.temporal_layering_mode;
+  if (opt.ts_number_layers == 3) {
+    cfg->ts_rate_decimator[0] = 4;
+    cfg->ts_rate_decimator[1] = 2;
+    cfg->ts_rate_decimator[2] = 1;
+    cfg->ts_periodicity = 4;
+    cfg->ts_layer_id[0] = 0;
+    cfg->ts_layer_id[1] = 2;
+    cfg->ts_layer_id[2] = 1;
+    cfg->ts_layer_id[3] = 2;
+  } else {
+    cfg->ts_rate_decimator[0] = 1;
+    cfg->ts_periodicity = 1;
+    cfg->ts_layer_id[0] = 0;
+  }
+  SetVp9SvcBitrates(cfg, opt.bitrates);
+
+  ASSERT_EQ(vpx_codec_enc_init(enc, iface, cfg, 0), VPX_CODEC_OK);
+
+  vpx_svc_extra_cfg_t svc_params = {};
+  for (int s = 0; s < 3; ++s) {
+    svc_params.scaling_factor_num[s] = 1;
+    svc_params.scaling_factor_den[s] = opt.scale_den[s];
+    svc_params.speed_per_layer[s] = 7;
+  }
+  for (unsigned int i = 0; i < 3 * opt.ts_number_layers; ++i) {
+    svc_params.min_quantizers[i] = 2;
+    svc_params.max_quantizers[i] = 52;
+  }
+
+  ASSERT_EQ(vpx_codec_control(enc, VP8E_SET_CPUUSED, 7), VPX_CODEC_OK);
+  ASSERT_EQ(
+      vpx_codec_control(enc, VP9E_SET_NOISE_SENSITIVITY, opt.noise_sensitivity),
+      VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(enc, VP9E_SET_AQ_MODE, 3), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(enc, VP9E_SET_SVC, 1), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(enc, VP9E_SET_SVC_PARAMETERS, &svc_params),
+            VPX_CODEC_OK);
+}
+
+// Bug: 597803903.
+// Verify denoiser buffer sizing when denoising is enabled dynamically after a
+// dropped SVC superframe (both with top spatial layer inactive and active).
+TEST(EncodeAPI, VP9SvcDenoiserAfterSuperframeDrop) {
+  constexpr int kWidth = 192;
+  constexpr int kHeight = 1296;
+  constexpr uint32_t kDuration = 90000 / 8;
+
+  for (const bool layer2_active : { false, true }) {
+    SCOPED_TRACE(layer2_active);
+    libvpx_test::ACMRandom rng(libvpx_test::ACMRandom::DeterministicSeed());
+    // SL0 is 1/2 (96x648); SL1 and SL2 are 1/1 (192x1296). Start with denoiser
+    // off and low bitrates so a full superframe drop occurs first.
+    const Vp9SvcDenoiserConfig opt = {
+      kWidth,
+      kHeight,
+      /*ts_number_layers=*/3,
+      VP9E_TEMPORAL_LAYERING_MODE_0212,
+      /*dropframe_thresh=*/30,
+      /*resize_allowed=*/0,
+      { 20, 40, layer2_active ? 60u : 0u },
+      { 2, 1, 1 },
+      /*noise_sensitivity=*/0,
+    };
+    vpx_codec_enc_cfg_t cfg;
+    vpx_codec_ctx_t enc;
+    ASSERT_NO_FATAL_FAILURE(InitVp9SvcDenoiserEncoder(opt, &cfg, &enc));
+
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_INTER_LAYER_PRED,
+                                INTER_LAYER_PRED_ON_CONSTRAINED),
+              VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_POSTENCODE_DROP, 1),
+              VPX_CODEC_OK);
+
+    vpx_svc_frame_drop_t drop_cfg = {};
+    drop_cfg.framedrop_mode = FULL_SUPERFRAME_DROP;
+    drop_cfg.max_consec_drop = 2;
+    for (int s = 0; s < 3; ++s) drop_cfg.framedrop_thresh[s] = 30;
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_FRAME_DROP_LAYER, &drop_cfg),
+              VPX_CODEC_OK);
+
+    int non_empty_pkts = 0;
+    vpx_codec_priv_output_cx_pkt_cb_pair_t cbp = { CountNonEmptyPktCallback,
+                                                   &non_empty_pkts };
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_REGISTER_CX_CALLBACK,
+                                reinterpret_cast<void *>(&cbp)),
+              VPX_CODEC_OK);
+
+    vpx_image_t *const img =
+        CreateImage(VPX_BITS_8, VPX_IMG_FMT_I420, kWidth, kHeight);
+    ASSERT_NE(img, nullptr);
+
+    // Step 1: Encode noisy frames until a whole superframe is dropped.
+    vpx_codec_pts_t pts = 0;
+    bool dropped = false;
+    for (int f = 0; f < 30; ++f) {
+      FillNoisyOrFlatImage(img, /*noise=*/true, &rng);
+      non_empty_pkts = 0;
+      ASSERT_EQ(
+          vpx_codec_encode(&enc, img, pts, kDuration,
+                           f == 0 ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME),
+          VPX_CODEC_OK);
+      pts += kDuration;
+      if (f > 0 && non_empty_pkts == 0) {
+        dropped = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(dropped);
+
+    // Step 2: Enable denoising dynamically and enable all spatial layers so the
+    // layer2_active == false pass covers enabling both SL2 and denoising.
+    SetVp9SvcBitrates(&cfg, { 60, 120, 180 });
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_NOISE_SENSITIVITY, 1),
+              VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_enc_config_set(&enc, &cfg), VPX_CODEC_OK);
+
+    // Step 3: Alternate flat and noisy frames so SL2 runs
+    // vp9_denoiser_denoise() across the full 192x1296 frame.
+    for (int f = 0; f < 44; ++f) {
+      FillNoisyOrFlatImage(img, /*noise=*/(f % 11 == 10), &rng);
+      ASSERT_EQ(vpx_codec_encode(&enc, img, pts, kDuration, 0, VPX_DL_REALTIME),
+                VPX_CODEC_OK);
+      pts += kDuration;
+    }
+
+    vpx_img_free(img);
+    ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
+  }
+}
+
+// Verify dynamically resized single_layer_svc reallocates denoiser buffers at
+// the shrunk cm->width/cm->height rather than oxcf->width/oxcf->height.
+TEST(EncodeAPI, VP9SingleLayerSvcDynamicResizeDenoiser) {
+  constexpr int kWidth = 1280;
+  constexpr int kHeight = 720;
+  constexpr uint32_t kDuration = 90000 / 30;
+  libvpx_test::ACMRandom rng(libvpx_test::ACMRandom::DeterministicSeed());
+
+  const Vp9SvcDenoiserConfig opt = {
+    kWidth,
+    kHeight,
+    /*ts_number_layers=*/1,
+    VP9E_TEMPORAL_LAYERING_MODE_BYPASS,
+    /*dropframe_thresh=*/0,
+    /*resize_allowed=*/1,
+    { 0, 0, 50 },
+    { 4, 2, 1 },
+    /*noise_sensitivity=*/1,
+  };
+  vpx_codec_enc_cfg_t cfg;
+  vpx_codec_ctx_t enc;
+  ASSERT_NO_FATAL_FAILURE(InitVp9SvcDenoiserEncoder(opt, &cfg, &enc));
+  ASSERT_EQ(vpx_codec_enc_config_set(&enc, &cfg), VPX_CODEC_OK);
+
+  vpx_image_t *const img =
+      CreateImage(VPX_BITS_8, VPX_IMG_FMT_I420, kWidth, kHeight);
+  ASSERT_NE(img, nullptr);
+
+  vpx_svc_layer_id_t layer_id = {};
+  layer_id.spatial_layer_id = 2;
+  vpx_codec_pts_t pts = 0;
+  for (int f = 0; f < 10; ++f) {
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_LAYER_ID, &layer_id),
+              VPX_CODEC_OK);
+    vpx_svc_ref_frame_config_t ref_cfg = {};
+    ref_cfg.lst_fb_idx[2] = 0;
+    ref_cfg.reference_last[2] = (f > 0) ? 1 : 0;
+    ref_cfg.update_buffer_slot[2] = (1 << 0);
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_REF_FRAME_CONFIG, &ref_cfg),
+              VPX_CODEC_OK);
+    FillNoisyOrFlatImage(img, /*noise=*/true, &rng);
+    ASSERT_EQ(
+        vpx_codec_encode(&enc, img, pts, kDuration,
+                         f == 0 ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME),
+        VPX_CODEC_OK);
+    pts += kDuration;
+  }
+
+  vpx_img_free(img);
+  ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
+}
+
+// Verify vp9_denoiser_alloc() sizes the second denoised spatial layer using
+// svc->first_layer_denoise (SL1) rather than svc->spatial_layer_id (SL0).
+TEST(EncodeAPI, VP9SvcDenoiserNoiseSensitivity2BufferSize) {
+  constexpr int kWidth = 320;
+  constexpr int kHeight = 240;
+  constexpr uint32_t kDuration = 90000 / 30;
+  libvpx_test::ACMRandom rng(libvpx_test::ACMRandom::DeterministicSeed());
+
+  // SL0 is 1/4 while SL1 and SL2 are 1/1; without using first_layer_denoise,
+  // SL1's denoiser buffers are allocated at SL0's 1/4 size.
+  const Vp9SvcDenoiserConfig opt = {
+    kWidth,
+    kHeight,
+    /*ts_number_layers=*/1,
+    VP9E_TEMPORAL_LAYERING_MODE_NOLAYERING,
+    /*dropframe_thresh=*/0,
+    /*resize_allowed=*/0,
+    { 100, 200, 300 },
+    { 4, 1, 1 },
+    /*noise_sensitivity=*/2,
+  };
+  vpx_codec_enc_cfg_t cfg;
+  vpx_codec_ctx_t enc;
+  ASSERT_NO_FATAL_FAILURE(InitVp9SvcDenoiserEncoder(opt, &cfg, &enc));
+
+  vpx_image_t *const img =
+      CreateImage(VPX_BITS_8, VPX_IMG_FMT_I420, kWidth, kHeight);
+  ASSERT_NE(img, nullptr);
+
+  vpx_codec_pts_t pts = 0;
+  for (int f = 0; f < 10; ++f) {
+    FillNoisyOrFlatImage(img, /*noise=*/(f % 5 == 0), &rng);
+    ASSERT_EQ(
+        vpx_codec_encode(&enc, img, pts, kDuration,
+                         f == 0 ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME),
+        VPX_CODEC_OK);
+    pts += kDuration;
+  }
+
+  vpx_img_free(img);
+  ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
+}
 #endif  // CONFIG_VP9_TEMPORAL_DENOISING
 
 // Bug: 575939911.
