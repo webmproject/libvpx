@@ -6343,6 +6343,243 @@ TEST(EncodeAPI, Vp9SvcLastInterLayerNewmvScreenContent) {
   vpx_img_free(img_half);
   ASSERT_EQ(vpx_codec_destroy(&enc), VPX_CODEC_OK);
 }
+
+// Regression test for OOB read in mv_cost() when SVC base_mv is used as
+// center_mv in combined_motion_search() while diverging from ref_mv beyond
+// MV_MAX (e.g., high-motion screen content with inter-layer prediction off).
+// Bug: 598034022.
+TEST(EncodeAPI, Vp9SvcBaseMvCostRange) {
+  constexpr int kWidth = 2560;
+  constexpr int kHeight = 512;
+  constexpr int kSpatialLayers = 2;
+  constexpr int kNumFrames = 6;
+  constexpr int kDeltaLow = -2000;
+  constexpr int kDeltaHigh = 100;
+  constexpr int kAmpLow = 100;
+  constexpr int kAmpHigh = 30;
+  constexpr int kCell = 512;
+  constexpr uint32_t kSeed = 7u;
+
+  // Deterministic 32-bit coordinate hash for synthetic pattern generation.
+  // Uses uint64_t intermediates masked to 32 bits to avoid unsigned overflow
+  // under -fsanitize=integer.
+  auto hash32 = [](uint32_t x, uint32_t y, uint32_t s) -> uint32_t {
+    const uint64_t hx = static_cast<uint64_t>(x) * 0x9E3779B1ull;
+    const uint64_t hy =
+        ((static_cast<uint64_t>(y) + 0x7F4A7C15ull) & 0xffffffffu) *
+        0x85EBCA77ull;
+    const uint64_t hs = static_cast<uint64_t>(s) * 0xC2B2AE3Dull;
+    uint32_t h = static_cast<uint32_t>((hx ^ hy ^ hs) & 0xffffffffu);
+    h ^= h >> 15;
+    h = static_cast<uint32_t>((static_cast<uint64_t>(h) * 0x2C1B3C6Dull) &
+                              0xffffffffu);
+    h ^= h >> 12;
+    h = static_cast<uint32_t>((static_cast<uint64_t>(h) * 0x297A2D39ull) &
+                              0xffffffffu);
+    h ^= h >> 15;
+    return h;
+  };
+
+  auto smooth = [&](int64_t x, int64_t y) -> int {
+    const int64_t gx = x >= 0 ? x / kCell : (x - kCell + 1) / kCell;
+    const int64_t gy = y >= 0 ? y / kCell : (y - kCell + 1) / kCell;
+    const int fx = static_cast<int>(x - gx * kCell);
+    const int fy = static_cast<int>(y - gy * kCell);
+    const int a =
+        hash32(static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), kSeed) &
+        255;
+    const int b = hash32(static_cast<uint32_t>(gx + 1),
+                         static_cast<uint32_t>(gy), kSeed) &
+                  255;
+    const int c = hash32(static_cast<uint32_t>(gx),
+                         static_cast<uint32_t>(gy + 1), kSeed) &
+                  255;
+    const int d = hash32(static_cast<uint32_t>(gx + 1),
+                         static_cast<uint32_t>(gy + 1), kSeed) &
+                  255;
+    const int top = a * (kCell - fx) + b * fx;
+    const int bot = c * (kCell - fx) + d * fx;
+    return (top * (kCell - fy) + bot * fy) / (kCell * kCell);
+  };
+
+  vpx_codec_iface_t *const iface = vpx_codec_vp9_cx();
+  vpx_codec_enc_cfg_t cfg = {};
+  ASSERT_EQ(vpx_codec_enc_config_default(iface, &cfg, 0), VPX_CODEC_OK);
+  cfg.g_bit_depth = VPX_BITS_8;
+  cfg.g_profile = 0;
+  cfg.g_input_bit_depth = 8;
+  cfg.g_w = kWidth;
+  cfg.g_h = kHeight;
+  cfg.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
+  cfg.g_timebase.num = 1;
+  cfg.g_timebase.den = 90000;
+  cfg.g_lag_in_frames = 0;
+  cfg.rc_dropframe_thresh = 30;
+  cfg.rc_end_usage = VPX_CBR;
+  cfg.g_pass = VPX_RC_ONE_PASS;
+  cfg.rc_min_quantizer = 8;
+  cfg.rc_max_quantizer = 52;
+  cfg.rc_undershoot_pct = 50;
+  cfg.rc_overshoot_pct = 50;
+  cfg.rc_buf_initial_sz = 500;
+  cfg.rc_buf_optimal_sz = 600;
+  cfg.rc_buf_sz = 1000;
+  cfg.kf_mode = VPX_KF_DISABLED;
+  cfg.kf_max_dist = 3000;
+  cfg.kf_min_dist = 3000;
+  cfg.rc_resize_allowed = 0;
+  cfg.g_threads = 1;
+  cfg.ts_number_layers = 1;
+  cfg.ts_rate_decimator[0] = 1;
+  cfg.ts_periodicity = 1;
+  cfg.ts_layer_id[0] = 0;
+  cfg.temporal_layering_mode = VP9E_TEMPORAL_LAYERING_MODE_BYPASS;
+  cfg.ss_number_layers = kSpatialLayers;
+  cfg.ss_target_bitrate[0] = 427;
+  cfg.ss_target_bitrate[1] = 1410;
+  cfg.layer_target_bitrate[0] = 427;
+  cfg.layer_target_bitrate[1] = 1410;
+  cfg.rc_target_bitrate = 1837;
+
+  vpx_svc_extra_cfg_t svc_cfg = {};
+  for (int i = 0; i < kSpatialLayers; ++i) {
+    svc_cfg.min_quantizers[i] = 8;
+    svc_cfg.max_quantizers[i] = 52;
+    svc_cfg.scaling_factor_num[i] = 1;
+    svc_cfg.scaling_factor_den[i] = 1 << (kSpatialLayers - 1 - i);
+    svc_cfg.speed_per_layer[i] = 7;
+  }
+
+  vpx_codec_ctx_t enc = {};
+  ASSERT_EQ(vpx_codec_enc_init(&enc, iface, &cfg, 0), VPX_CODEC_OK);
+  std::unique_ptr<vpx_codec_ctx_t, decltype(&vpx_codec_destroy)> enc_guard(
+      &enc, vpx_codec_destroy);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_NOISE_SENSITIVITY, 0),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_MAX_INTRA_BITRATE_PCT, 900),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_AQ_MODE, 3), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_FRAME_PARALLEL_DECODING, 0),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_GF_TEMPORAL_REF, 0),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC, 1), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_PARAMETERS, &svc_cfg),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_INTER_LAYER_PRED,
+                              INTER_LAYER_PRED_OFF),
+            VPX_CODEC_OK);
+
+  struct LayerStreams {
+    std::vector<std::vector<uint8_t>> layers[kSpatialLayers];
+  } streams;
+  auto collect_cb = [](vpx_codec_cx_pkt_t *pkt, void *user_data) {
+    if (pkt->kind != VPX_CODEC_CX_FRAME_PKT || pkt->data.frame.sz == 0) return;
+    auto *out = static_cast<LayerStreams *>(user_data);
+    const int sl = (pkt->data.frame.width[1] == kWidth) ? 1 : 0;
+    const auto *buf = static_cast<const uint8_t *>(pkt->data.frame.buf);
+    out->layers[sl].emplace_back(buf, buf + pkt->data.frame.sz);
+  };
+  vpx_codec_priv_output_cx_pkt_cb_pair_t cbp = { +collect_cb, &streams };
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_REGISTER_CX_CALLBACK,
+                              reinterpret_cast<void *>(&cbp)),
+            VPX_CODEC_OK);
+
+  vpx_svc_frame_drop_t fd = {};
+  fd.framedrop_mode = FULL_SUPERFRAME_DROP;
+  fd.max_consec_drop = 2;
+  for (int i = 0; i < kSpatialLayers; ++i) fd.framedrop_thresh[i] = 30;
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_FRAME_DROP_LAYER, &fd),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_TILE_COLUMNS, 0), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_ROW_MT, 1), VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_TUNE_CONTENT, VP9E_CONTENT_SCREEN),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP8E_SET_STATIC_THRESHOLD, 1),
+            VPX_CODEC_OK);
+  ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_POSTENCODE_DROP, 1), VPX_CODEC_OK);
+
+  std::unique_ptr<vpx_image_t, decltype(&vpx_img_free)> img(
+      vpx_img_alloc(nullptr, VPX_IMG_FMT_I420, kWidth, kHeight, 1),
+      vpx_img_free);
+  ASSERT_NE(img, nullptr);
+
+  vpx_codec_pts_t pts = 0;
+  for (int f = 0; f < kNumFrames; ++f) {
+    // Combine a smooth low-frequency pattern scrolling by kDeltaLow (tracked
+    // by SL0) with a 2x2-canceling checkerboard scrolling by kDeltaHigh
+    // (visible only to SL1) so SL0's scaled base_mv diverges widely from SL1.
+    const int64_t off_low = static_cast<int64_t>(f) * kDeltaLow;
+    const int64_t off_high = static_cast<int64_t>(f) * kDeltaHigh;
+    for (int y = 0; y < kHeight; ++y) {
+      uint8_t *const row =
+          img->planes[VPX_PLANE_Y] + static_cast<size_t>(y) * img->stride[0];
+      for (int x = 0; x < kWidth; ++x) {
+        const int64_t xl = x + off_low;
+        const int64_t xh = x + off_high;
+        int v = 128 + (smooth(xl, y) - 128) * kAmpLow / 128;
+        const int sgn = ((xh + y) & 1) ? 1 : -1;
+        const int m = (hash32(static_cast<uint32_t>(xh >> 1),
+                              static_cast<uint32_t>(y >> 1), kSeed ^ 0x55u) &
+                       1)
+                          ? 1
+                          : -1;
+        v += sgn * m * kAmpHigh;
+        row[x] = static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+      }
+    }
+    for (int p = 1; p < 3; ++p) {
+      for (int y = 0; y < kHeight / 2; ++y) {
+        memset(img->planes[p] + static_cast<size_t>(y) * img->stride[p], 128,
+               kWidth / 2);
+      }
+    }
+
+    vpx_svc_layer_id_t layer_id = {};
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_LAYER_ID, &layer_id),
+              VPX_CODEC_OK);
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_FRAME_DROP_LAYER, &fd),
+              VPX_CODEC_OK);
+    vpx_svc_ref_frame_config_t ref_cfg = {};
+    for (int sl = 0; sl < kSpatialLayers; ++sl) {
+      if (f > 0) {
+        ref_cfg.lst_fb_idx[sl] = sl;
+        ref_cfg.reference_last[sl] = 1;
+      }
+      ref_cfg.update_buffer_slot[sl] = 1 << sl;
+      ref_cfg.duration[sl] = 90000 / 30;
+    }
+    ASSERT_EQ(vpx_codec_control(&enc, VP9E_SET_SVC_REF_FRAME_CONFIG, &ref_cfg),
+              VPX_CODEC_OK);
+    ASSERT_EQ(
+        vpx_codec_encode(&enc, img.get(), pts, 3000,
+                         f == 0 ? VPX_EFLAG_FORCE_KF : 0, VPX_DL_REALTIME),
+        VPX_CODEC_OK)
+        << vpx_codec_error_detail(&enc);
+    pts += 3000;
+  }
+  EXPECT_GT(streams.layers[0].size(), 0u);
+  EXPECT_GT(streams.layers[1].size(), 1u);
+
+#if CONFIG_VP9_DECODER &&  \
+    (!CONFIG_SIZE_LIMIT || \
+     (DECODE_WIDTH_LIMIT >= 2560 && DECODE_HEIGHT_LIMIT >= 512))
+  for (int sl = 0; sl < kSpatialLayers; ++sl) {
+    vpx_codec_ctx_t dec = {};
+    ASSERT_EQ(vpx_codec_dec_init(&dec, vpx_codec_vp9_dx(), nullptr, 0),
+              VPX_CODEC_OK);
+    std::unique_ptr<vpx_codec_ctx_t, decltype(&vpx_codec_destroy)> dec_guard(
+        &dec, vpx_codec_destroy);
+    for (const auto &frame : streams.layers[sl]) {
+      EXPECT_EQ(
+          vpx_codec_decode(&dec, frame.data(),
+                           static_cast<unsigned int>(frame.size()), nullptr, 0),
+          VPX_CODEC_OK)
+          << vpx_codec_error_detail(&dec);
+    }
+  }
+#endif  // CONFIG_VP9_DECODER && (!CONFIG_SIZE_LIMIT || ...)
+}
 #endif  // CONFIG_VP9_ENCODER
 
 }  // namespace

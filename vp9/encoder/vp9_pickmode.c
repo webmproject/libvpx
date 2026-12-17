@@ -199,10 +199,14 @@ static int combined_motion_search(VP9_COMP *cpi, MACROBLOCK *x,
 
   // Limit motion vector for large lightning change.
   if (cpi->oxcf.speed > 5 && x->lowvar_highsumdiff) {
-    x->mv_limits.col_min = VPXMAX(x->mv_limits.col_min, -10);
-    x->mv_limits.row_min = VPXMAX(x->mv_limits.row_min, -10);
-    x->mv_limits.col_max = VPXMIN(x->mv_limits.col_max, 10);
-    x->mv_limits.row_max = VPXMIN(x->mv_limits.row_max, 10);
+    if (x->mv_limits.col_min <= 10 && x->mv_limits.col_max >= -10) {
+      x->mv_limits.col_min = VPXMAX(x->mv_limits.col_min, -10);
+      x->mv_limits.col_max = VPXMIN(x->mv_limits.col_max, 10);
+    }
+    if (x->mv_limits.row_min <= 10 && x->mv_limits.row_max >= -10) {
+      x->mv_limits.row_min = VPXMAX(x->mv_limits.row_min, -10);
+      x->mv_limits.row_max = VPXMIN(x->mv_limits.row_max, 10);
+    }
   }
 
   assert(x->mv_best_ref_index[ref] <= 2);
@@ -214,10 +218,17 @@ static int combined_motion_search(VP9_COMP *cpi, MACROBLOCK *x,
   mvp_full.col >>= 3;
   mvp_full.row >>= 3;
 
-  if (!use_base_mv)
+  if (!use_base_mv) {
     center_mv = ref_mv;
-  else
+  } else {
     center_mv = tmp_mv->as_mv;
+    assert(x->mv_limits.col_min <= x->mv_limits.col_max &&
+           x->mv_limits.row_min <= x->mv_limits.row_max);
+    // Bound center_mv to the full-pel search window so the differential MV
+    // against any searched candidate stays within [-MV_MAX, MV_MAX).
+    clamp_mv(&center_mv, x->mv_limits.col_min * 8, x->mv_limits.col_max * 8,
+             x->mv_limits.row_min * 8, x->mv_limits.row_max * 8);
+  }
 
   {
     int use_mv_part = 0;
