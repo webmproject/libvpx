@@ -2100,8 +2100,19 @@ static void setup_denoiser_buffer(VP9_COMP *cpi) {
   VP9_COMMON *const cm = &cpi->common;
   if (cpi->oxcf.noise_sensitivity > 0 &&
       !cpi->denoiser.frame_buffer_initialized) {
+    // For multi-layer SVC, allocate for the top-layer resolution (oxcf) rather
+    // than cm->width/cm->height, which can still hold a lower spatial layer's
+    // size if denoising is enabled dynamically after a frame drop or partial
+    // superframe. Keep cm->width/cm->height for dynamically resized
+    // single_layer_svc, where set_frame_size() reallocates for the shrunk size.
+    const int use_oxcf_size =
+        cpi->use_svc && cpi->svc.number_spatial_layers > 1 &&
+        !(cpi->svc.single_layer_svc &&
+          (cpi->resize_pending != 0 || cpi->resize_state != ORIG));
+    const int width = use_oxcf_size ? cpi->oxcf.width : cm->width;
+    const int height = use_oxcf_size ? cpi->oxcf.height : cm->height;
     if (vp9_denoiser_alloc(cm, &cpi->svc, &cpi->denoiser, cpi->use_svc,
-                           cpi->oxcf.noise_sensitivity, cm->width, cm->height,
+                           cpi->oxcf.noise_sensitivity, width, height,
                            cm->subsampling_x, cm->subsampling_y,
 #if CONFIG_VP9_HIGHBITDEPTH
                            cm->use_highbitdepth,
@@ -6169,6 +6180,13 @@ int vp9_get_compressed_data(VP9_COMP *cpi, unsigned int *frame_flags,
 #endif
 
   if (is_one_pass_svc(cpi)) {
+    // Avoid starting layer 0 (and overwriting cm->width/cm->height) when the
+    // lookahead is empty, e.g. on an extra loop iteration after a dropped
+    // superframe.
+    if (cpi->lookahead == NULL || vp9_lookahead_depth(cpi->lookahead) == 0) {
+      *size = 0;
+      return -1;
+    }
     vp9_one_pass_svc_start_layer(cpi);
   }
 

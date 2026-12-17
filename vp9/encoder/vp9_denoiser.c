@@ -616,11 +616,6 @@ int vp9_denoiser_alloc(VP9_COMMON *cm, struct SVC *svc, VP9_DENOISER *denoiser,
   int scaled_width = width;
   int scaled_height = height;
   if (use_svc) {
-    LAYER_CONTEXT *lc = &svc->layer_context[svc->spatial_layer_id *
-                                                svc->number_temporal_layers +
-                                            svc->temporal_layer_id];
-    get_layer_resolution(width, height, lc->scaling_factor_num,
-                         lc->scaling_factor_den, &scaled_width, &scaled_height);
     // For SVC: only denoise at most 2 spatial (highest) layers.
     if (noise_sen >= 2)
       // Denoise from one spatial layer below the top.
@@ -629,6 +624,14 @@ int vp9_denoiser_alloc(VP9_COMMON *cm, struct SVC *svc, VP9_DENOISER *denoiser,
       // Only denoise the top spatial layer.
       svc->first_layer_denoise = VPXMAX(svc->number_spatial_layers - 1, 0);
     num_layers = svc->number_spatial_layers - svc->first_layer_denoise;
+    if (num_layers > 1) {
+      const LAYER_CONTEXT *const lc =
+          &svc->layer_context[svc->first_layer_denoise *
+                              svc->number_temporal_layers];
+      get_layer_resolution(width, height, lc->scaling_factor_num,
+                           lc->scaling_factor_den, &scaled_width,
+                           &scaled_height);
+    }
   }
   assert(denoiser != NULL);
   denoiser->num_ref_frames = use_svc ? SVC_REF_FRAMES : NONSVC_REF_FRAMES;
