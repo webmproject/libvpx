@@ -19,8 +19,10 @@
 #include "gtest/gtest.h"
 
 #include "./vp9_rtcd.h"
+#include "./vpx_dsp_rtcd.h"
 #include "test/register_state_check.h"
 #include "vp9/common/vp9_entropymv.h"
+#include "vp9/common/vp9_reconinter.h"
 #include "vp9/common/vp9_scale.h"
 #include "vp9/encoder/vp9_encoder.h"
 #include "vp9/encoder/vp9_mcomp.h"
@@ -1228,6 +1230,11 @@ struct MockSubpelState {
   uint8_t *origin_ptr;
   unsigned int grid[kSubSize][kSubSize];
   std::vector<SubpelProbe> probes;
+  int convolve_calls;
+  int svaf_calls;
+  int last_svaf_xoff;
+  int last_svaf_yoff;
+  const uint8_t *last_svaf_second_pred;
   int last_convolve_r;
   int last_convolve_c;
   bool has_last_convolve;
@@ -1287,6 +1294,7 @@ void MockSubpelConvolve(const uint8_t *src, ptrdiff_t src_stride, uint8_t *dst,
   int int_r = 0;
   int int_c = 0;
   PreBufOffsetToPel(src, &int_r, &int_c);
+  ++g_mock_subpel->convolve_calls;
   g_mock_subpel->last_convolve_r = int_r * 8 + (y0_q4 >> 1);
   g_mock_subpel->last_convolve_c = int_c * 8 + (x0_q4 >> 1);
   g_mock_subpel->has_last_convolve = true;
@@ -1332,6 +1340,21 @@ unsigned int MockSubpelSvf(const uint8_t *src_ptr, int src_stride, int x_offset,
       LookupSubpelGrid(int_r * 8 + y_offset, int_c * 8 + x_offset);
   *sse = err;
   return err;
+}
+
+unsigned int MockSubpelSvaf(const uint8_t *src_ptr, int src_stride,
+                            int x_offset, int y_offset, const uint8_t *ref_ptr,
+                            int ref_stride, unsigned int *sse,
+                            const uint8_t *second_pred) {
+  if (g_mock_subpel != nullptr) {
+    EXPECT_FALSE(g_mock_subpel->has_last_convolve);
+    ++g_mock_subpel->svaf_calls;
+    g_mock_subpel->last_svaf_xoff = x_offset;
+    g_mock_subpel->last_svaf_yoff = y_offset;
+    g_mock_subpel->last_svaf_second_pred = second_pred;
+  }
+  return MockSubpelSvf(src_ptr, src_stride, x_offset, y_offset, ref_ptr,
+                       ref_stride, sse);
 }
 
 struct MockSubpelFixture {
@@ -1385,6 +1408,7 @@ struct MockSubpelFixture {
 
     vfp.vf = MockSubpelVf;
     vfp.svf = MockSubpelSvf;
+    vfp.svaf = MockSubpelSvaf;
     g_mock_subpel = &state;
   }
 
@@ -1399,13 +1423,18 @@ struct MockSubpelFixture {
 
   uint32_t RunSubpelTree(MV *bestmv, const MV *ref_mv, int iters_per_step,
                          int use_accurate_subpel_search, uint32_t *distortion,
-                         uint32_t *sse1) {
+                         uint32_t *sse1, const uint8_t *second_pred = nullptr) {
     state.probes.clear();
+    state.convolve_calls = 0;
+    state.svaf_calls = 0;
+    state.last_svaf_xoff = -1;
+    state.last_svaf_yoff = -1;
+    state.last_svaf_second_pred = nullptr;
     state.has_last_convolve = false;
     return vp9_find_best_sub_pixel_tree(
         &x, bestmv, ref_mv, /*allow_hp=*/1, /*error_per_bit=*/0, &vfp,
         /*forced_stop=*/2, iters_per_step, /*cost_list=*/nullptr, mvjcost,
-        mvcost, distortion, sse1, /*second_pred=*/nullptr, /*w=*/8, /*h=*/8,
+        mvcost, distortion, sse1, second_pred, /*w=*/8, /*h=*/8,
         use_accurate_subpel_search);
   }
 };
@@ -1610,6 +1639,323 @@ TEST_F(MotionVectorSubPelTest, SecondLevelEarlyExitWhenOrthoDoesNotImprove) {
                                                      { 8, 4 }, { 4, 8 } };
     EXPECT_EQ(fix.state.probes, expected_diag) << "accurate=" << accurate;
   }
+}
+
+TEST_F(MotionVectorSubPelTest, ZeroOffsetAccurateSkipsConvolveAndUsesSvaf) {
+  MockSubpelFixture &fix = f();
+  const MV ref = { 0, 0 };
+  DECLARE_ALIGNED(32, uint8_t, second_pred[8 * 8]) = {};
+
+  // Start at (0, -1) in full pel (0, -8) Q3. Force one right step to (0, -4),
+  // so second-level step probes (br0, bc0 + 4) = (0, 0) Q3 where both
+  // subpel_x and subpel_y are zero and MockSubpelConvolve must be skipped.
+  fix.SetErr(0, -8, 1000);
+  fix.SetErr(0, -12, 950);
+  fix.SetErr(0, -4, 600);
+  fix.SetErr(-4, -8, 950);
+  fix.SetErr(4, -8, 900);
+  fix.SetErr(4, -4, 700);
+  fix.SetErr(0, 0, 200);  // integer site (0, 0): unscaled path skips convolve
+
+  MV best = { 0, -1 };
+  uint32_t dist = 0;
+  uint32_t sse = 0;
+  EXPECT_EQ(fix.RunSubpelTree(&best, &ref, /*iters_per_step=*/2, USE_4_TAPS,
+                              &dist, &sse, second_pred),
+            200u);
+  EXPECT_EQ(best.row, 0);
+  EXPECT_EQ(best.col, 0);
+  EXPECT_EQ(dist, 200u);
+  EXPECT_EQ(sse, 200u);
+  // Center (0,-8) skips convolve via setup_center_error and (0,0) skips
+  // convolve via the unscaled integer fast path in accurate_sub_pel_search;
+  // only those 2 UMV-padded integer sites call svaf(0, 0). The remaining 7
+  // fractional probes call MockSubpelConvolve + comp_avg_pred + vf.
+  EXPECT_EQ(fix.state.svaf_calls, 2);
+  EXPECT_EQ(fix.state.convolve_calls, 7);
+  EXPECT_EQ(fix.state.last_svaf_xoff, 0);
+  EXPECT_EQ(fix.state.last_svaf_yoff, 0);
+  EXPECT_EQ(fix.state.last_svaf_second_pred, second_pred);
+}
+
+TEST_F(MotionVectorSubPelTest, UnscaledAccurateMatchesBuildInterPredictor) {
+  uint64_t rng = 0x51a7b3c9e1234567ULL;
+  constexpr int kStride = 128;
+  constexpr int kRefRows = 128;
+  constexpr int kPad = 32;
+  DECLARE_ALIGNED(32, uint8_t, src[64 * kStride]);
+  std::vector<uint8_t> ref_buf(kStride * kRefRows);
+  DECLARE_ALIGNED(32, uint8_t, second_pred[64 * 64]);
+  for (uint8_t &v : src) v = static_cast<uint8_t>(NextU32(&rng) & 0xff);
+  for (uint8_t &v : ref_buf) v = static_cast<uint8_t>(NextU32(&rng) & 0xff);
+  for (uint8_t &v : second_pred) v = static_cast<uint8_t>(NextU32(&rng) & 0xff);
+
+  MACROBLOCK x;
+  YV12_BUFFER_CONFIG cur_buf;
+  struct scale_factors sf;
+  vp9_variance_fn_ptr_t vfp;
+  int cost_r[2 * MV_MAX];
+  int cost_c[2 * MV_MAX];
+  int *mvcost[2] = { &cost_r[MV_MAX], &cost_c[MV_MAX] };
+  int mvjcost[MV_JOINTS] = { 120, 240, 240, 360 };
+  std::memset(&x, 0, sizeof(x));
+  std::memset(&cur_buf, 0, sizeof(cur_buf));
+  std::memset(&vfp, 0, sizeof(vfp));
+  for (int i = 0; i < 2 * MV_MAX; ++i) {
+    const int d = std::abs(i - MV_MAX);
+    cost_r[i] = d * 15;
+    cost_c[i] = d * 17;
+  }
+
+  x.plane[0].src.buf = src;
+  x.plane[0].src.stride = kStride;
+  x.e_mbd.plane[0].pre[0].buf = ref_buf.data() + kPad * kStride + kPad;
+  x.e_mbd.plane[0].pre[0].stride = kStride;
+  x.e_mbd.cur_buf = &cur_buf;
+  x.mv_limits.col_min = -4;
+  x.mv_limits.col_max = 4;
+  x.mv_limits.row_min = -4;
+  x.mv_limits.row_max = 4;
+#if CONFIG_VP9_HIGHBITDEPTH
+  vp9_setup_scale_factors_for_frame(&sf, 128, 128, 128, 128, 0);
+#else
+  vp9_setup_scale_factors_for_frame(&sf, 128, 128, 128, 128);
+#endif
+  x.me_sf = &sf;
+
+  const MV start_mvs[] = { { -1, -2 }, { 0, 0 }, { 1, 2 } };
+  const MV ref_mv = { -3, 5 };
+  const int kBlockSizes[] = { 8, 64 };
+  for (const int bs : kBlockSizes) {
+    if (bs == 8) {
+      vfp.vf = vpx_variance8x8;
+      vfp.svf = vpx_sub_pixel_variance8x8;
+      vfp.svaf = vpx_sub_pixel_avg_variance8x8;
+    } else {
+      vfp.vf = vpx_variance64x64;
+      vfp.svf = vpx_sub_pixel_variance64x64;
+      vfp.svaf = vpx_sub_pixel_avg_variance64x64;
+    }
+    for (const MV &start : start_mvs) {
+      for (int use_comp = 0; use_comp < 2; ++use_comp) {
+        const uint8_t *sec = use_comp ? second_pred : nullptr;
+        MV actual_mv = start;
+        uint32_t actual_dist = 0;
+        uint32_t actual_sse = 0;
+        const uint32_t actual_err = vp9_find_best_sub_pixel_tree(
+            &x, &actual_mv, &ref_mv, /*allow_hp=*/1, /*error_per_bit=*/64, &vfp,
+            /*forced_stop=*/0, /*iters_per_step=*/2,
+            /*cost_list=*/nullptr, mvjcost, mvcost, &actual_dist, &actual_sse,
+            sec, bs, bs, USE_8_TAPS);
+
+        DECLARE_ALIGNED(32, uint8_t, ref_pred[64 * 64]);
+        DECLARE_ALIGNED(32, uint8_t, avg_pred[64 * 64]);
+        vp9_build_inter_predictor(
+            x.e_mbd.plane[0].pre[0].buf, kStride, ref_pred, bs, &actual_mv, &sf,
+            bs, bs, 0, vp9_filter_kernels[EIGHTTAP], MV_PRECISION_Q3, 0, 0);
+        const uint8_t *eval_ptr = ref_pred;
+        if (sec != nullptr) {
+          vpx_comp_avg_pred(avg_pred, sec, bs, bs, ref_pred, bs);
+          eval_ptr = avg_pred;
+        }
+        uint32_t expected_sse = 0;
+        const uint32_t expected_dist =
+            vfp.vf(eval_ptr, bs, src, kStride, &expected_sse);
+        const MV diff = { static_cast<int16_t>(actual_mv.row - ref_mv.row),
+                          static_cast<int16_t>(actual_mv.col - ref_mv.col) };
+        const int mv_cost_val =
+            mvjcost[((diff.row != 0) ? 2 : 0) | ((diff.col != 0) ? 1 : 0)] +
+            mvcost[0][diff.row] + mvcost[1][diff.col];
+        const uint32_t expected_mverr =
+            static_cast<uint32_t>(ROUND64_POWER_OF_TWO(
+                static_cast<int64_t>(mv_cost_val) * 64,
+                RDDIV_BITS + VP9_PROB_COST_SHIFT - RD_EPB_SHIFT + 4));
+        EXPECT_EQ(actual_dist, expected_dist) << "bs=" << bs;
+        EXPECT_EQ(actual_sse, expected_sse) << "bs=" << bs;
+        EXPECT_EQ(actual_err, expected_dist + expected_mverr) << "bs=" << bs;
+      }
+    }
+    for (int use_comp = 0; use_comp < 2; ++use_comp) {
+      const uint8_t *sec = use_comp ? second_pred : nullptr;
+      DECLARE_ALIGNED(32, uint8_t, int_pred[64 * 64]);
+      if (sec != nullptr) {
+        vpx_comp_avg_pred(int_pred, sec, bs, bs, x.e_mbd.plane[0].pre[0].buf,
+                          kStride);
+      } else {
+        for (int r = 0; r < bs; ++r) {
+          std::memcpy(int_pred + r * bs,
+                      x.e_mbd.plane[0].pre[0].buf + r * kStride, bs);
+        }
+      }
+      MV skip_mv = { 0, 0 };
+      uint32_t skip_dist = 0;
+      uint32_t skip_sse = 0;
+      const uint32_t skip_err = vp9_skip_sub_pixel_tree(
+          &x, &skip_mv, &ref_mv, /*allow_hp=*/1, /*error_per_bit=*/64, &vfp,
+          /*forced_stop=*/0, /*iters_per_step=*/2, /*cost_list=*/nullptr,
+          mvjcost, mvcost, &skip_dist, &skip_sse, sec, bs, bs, USE_8_TAPS);
+      uint32_t skip_exp_sse = 0;
+      const uint32_t skip_exp_dist =
+          vfp.vf(int_pred, bs, src, kStride, &skip_exp_sse);
+      const uint32_t skip_exp_mverr =
+          static_cast<uint32_t>(ROUND64_POWER_OF_TWO(
+              static_cast<int64_t>(mvjcost[3] + mvcost[0][-ref_mv.row] +
+                                   mvcost[1][-ref_mv.col]) *
+                  64,
+              RDDIV_BITS + VP9_PROB_COST_SHIFT - RD_EPB_SHIFT + 4));
+      EXPECT_EQ(skip_dist, skip_exp_dist) << "skip bs=" << bs;
+      EXPECT_EQ(skip_sse, skip_exp_sse) << "skip bs=" << bs;
+      EXPECT_EQ(skip_err, skip_exp_dist + skip_exp_mverr) << "skip bs=" << bs;
+
+      x.plane[0].src.buf = int_pred;
+      x.plane[0].src.stride = bs;
+      MV int_mv = { 0, -1 };
+      uint32_t int_dist = 1u;
+      uint32_t int_sse = 1u;
+      const MV zero_ref = { 0, 0 };
+      const uint32_t int_err = vp9_find_best_sub_pixel_tree(
+          &x, &int_mv, &zero_ref, /*allow_hp=*/1, /*error_per_bit=*/0, &vfp,
+          /*forced_stop=*/2, /*iters_per_step=*/2, /*cost_list=*/nullptr,
+          mvjcost, mvcost, &int_dist, &int_sse, sec, bs, bs, USE_8_TAPS);
+      EXPECT_EQ(int_mv.row, 0) << "int bs=" << bs;
+      EXPECT_EQ(int_mv.col, 0) << "int bs=" << bs;
+      EXPECT_EQ(int_dist, 0u) << "int bs=" << bs;
+      EXPECT_EQ(int_sse, 0u) << "int bs=" << bs;
+      EXPECT_EQ(int_err, 0u) << "int bs=" << bs;
+      x.plane[0].src.buf = src;
+      x.plane[0].src.stride = kStride;
+    }
+  }
+
+#if CONFIG_VP9_HIGHBITDEPTH
+  {
+    DECLARE_ALIGNED(32, uint16_t, src16[64 * kStride]);
+    std::vector<uint16_t> ref16(kStride * kRefRows);
+    DECLARE_ALIGNED(32, uint16_t, second_pred16[64 * 64]);
+    for (uint16_t &v : src16) v = static_cast<uint16_t>(NextU32(&rng) & 0x3ff);
+    for (uint16_t &v : ref16) v = static_cast<uint16_t>(NextU32(&rng) & 0x3ff);
+    for (uint16_t &v : second_pred16)
+      v = static_cast<uint16_t>(NextU32(&rng) & 0x3ff);
+
+    cur_buf.flags = YV12_FLAG_HIGHBITDEPTH;
+    x.e_mbd.bd = 10;
+    x.plane[0].src.buf = CONVERT_TO_BYTEPTR(src16);
+    x.e_mbd.plane[0].pre[0].buf =
+        CONVERT_TO_BYTEPTR(ref16.data() + kPad * kStride + kPad);
+    vp9_setup_scale_factors_for_frame(&sf, 128, 128, 128, 128, 1);
+
+    for (const int bs : kBlockSizes) {
+      if (bs == 8) {
+        vfp.vf = vpx_highbd_10_variance8x8;
+        vfp.svf = vpx_highbd_10_sub_pixel_variance8x8;
+        vfp.svaf = vpx_highbd_10_sub_pixel_avg_variance8x8;
+      } else {
+        vfp.vf = vpx_highbd_10_variance64x64;
+        vfp.svf = vpx_highbd_10_sub_pixel_variance64x64;
+        vfp.svaf = vpx_highbd_10_sub_pixel_avg_variance64x64;
+      }
+      for (const MV &start : start_mvs) {
+        for (int use_comp = 0; use_comp < 2; ++use_comp) {
+          const uint8_t *sec =
+              use_comp ? CONVERT_TO_BYTEPTR(second_pred16) : nullptr;
+          MV actual_mv = start;
+          uint32_t actual_dist = 0;
+          uint32_t actual_sse = 0;
+          const uint32_t actual_err = vp9_find_best_sub_pixel_tree(
+              &x, &actual_mv, &ref_mv, /*allow_hp=*/1, /*error_per_bit=*/64,
+              &vfp, /*forced_stop=*/0, /*iters_per_step=*/2,
+              /*cost_list=*/nullptr, mvjcost, mvcost, &actual_dist, &actual_sse,
+              sec, bs, bs, USE_8_TAPS);
+
+          DECLARE_ALIGNED(32, uint16_t, ref_pred16[64 * 64]);
+          DECLARE_ALIGNED(32, uint16_t, avg_pred16[64 * 64]);
+          vp9_highbd_build_inter_predictor(
+              CONVERT_TO_SHORTPTR(x.e_mbd.plane[0].pre[0].buf), kStride,
+              ref_pred16, bs, &actual_mv, &sf, bs, bs, 0,
+              vp9_filter_kernels[EIGHTTAP], MV_PRECISION_Q3, 0, 0, 10);
+          const uint16_t *eval_ptr = ref_pred16;
+          if (sec != nullptr) {
+            vpx_highbd_comp_avg_pred(avg_pred16, second_pred16, bs, bs,
+                                     ref_pred16, bs);
+            eval_ptr = avg_pred16;
+          }
+          uint32_t expected_sse = 0;
+          const uint32_t expected_dist =
+              vfp.vf(CONVERT_TO_BYTEPTR(eval_ptr), bs,
+                     CONVERT_TO_BYTEPTR(src16), kStride, &expected_sse);
+          const MV diff = { static_cast<int16_t>(actual_mv.row - ref_mv.row),
+                            static_cast<int16_t>(actual_mv.col - ref_mv.col) };
+          const int mv_cost_val =
+              mvjcost[((diff.row != 0) ? 2 : 0) | ((diff.col != 0) ? 1 : 0)] +
+              mvcost[0][diff.row] + mvcost[1][diff.col];
+          const uint32_t expected_mverr =
+              static_cast<uint32_t>(ROUND64_POWER_OF_TWO(
+                  static_cast<int64_t>(mv_cost_val) * 64,
+                  RDDIV_BITS + VP9_PROB_COST_SHIFT - RD_EPB_SHIFT + 4));
+          EXPECT_EQ(actual_dist, expected_dist) << "bs=" << bs;
+          EXPECT_EQ(actual_sse, expected_sse) << "bs=" << bs;
+          EXPECT_EQ(actual_err, expected_dist + expected_mverr) << "bs=" << bs;
+        }
+      }
+      for (int use_comp = 0; use_comp < 2; ++use_comp) {
+        const uint8_t *sec =
+            use_comp ? CONVERT_TO_BYTEPTR(second_pred16) : nullptr;
+        DECLARE_ALIGNED(32, uint16_t, int_pred16[64 * 64]);
+        if (sec != nullptr) {
+          vpx_highbd_comp_avg_pred(
+              int_pred16, second_pred16, bs, bs,
+              CONVERT_TO_SHORTPTR(x.e_mbd.plane[0].pre[0].buf), kStride);
+        } else {
+          const uint16_t *pre16 =
+              CONVERT_TO_SHORTPTR(x.e_mbd.plane[0].pre[0].buf);
+          for (int r = 0; r < bs; ++r) {
+            std::memcpy(int_pred16 + r * bs, pre16 + r * kStride,
+                        bs * sizeof(uint16_t));
+          }
+        }
+        MV skip_mv = { 0, 0 };
+        uint32_t skip_dist = 0;
+        uint32_t skip_sse = 0;
+        const uint32_t skip_err = vp9_skip_sub_pixel_tree(
+            &x, &skip_mv, &ref_mv, /*allow_hp=*/1, /*error_per_bit=*/64, &vfp,
+            /*forced_stop=*/0, /*iters_per_step=*/2, /*cost_list=*/nullptr,
+            mvjcost, mvcost, &skip_dist, &skip_sse, sec, bs, bs, USE_8_TAPS);
+        uint32_t skip_exp_sse = 0;
+        const uint32_t skip_exp_dist =
+            vfp.vf(CONVERT_TO_BYTEPTR(int_pred16), bs,
+                   CONVERT_TO_BYTEPTR(src16), kStride, &skip_exp_sse);
+        const uint32_t skip_exp_mverr =
+            static_cast<uint32_t>(ROUND64_POWER_OF_TWO(
+                static_cast<int64_t>(mvjcost[3] + mvcost[0][-ref_mv.row] +
+                                     mvcost[1][-ref_mv.col]) *
+                    64,
+                RDDIV_BITS + VP9_PROB_COST_SHIFT - RD_EPB_SHIFT + 4));
+        EXPECT_EQ(skip_dist, skip_exp_dist) << "hbd skip bs=" << bs;
+        EXPECT_EQ(skip_sse, skip_exp_sse) << "hbd skip bs=" << bs;
+        EXPECT_EQ(skip_err, skip_exp_dist + skip_exp_mverr)
+            << "hbd skip bs=" << bs;
+
+        x.plane[0].src.buf = CONVERT_TO_BYTEPTR(int_pred16);
+        x.plane[0].src.stride = bs;
+        MV int_mv = { 0, -1 };
+        uint32_t int_dist = 1u;
+        uint32_t int_sse = 1u;
+        const MV zero_ref = { 0, 0 };
+        const uint32_t int_err = vp9_find_best_sub_pixel_tree(
+            &x, &int_mv, &zero_ref, /*allow_hp=*/1, /*error_per_bit=*/0, &vfp,
+            /*forced_stop=*/2, /*iters_per_step=*/2, /*cost_list=*/nullptr,
+            mvjcost, mvcost, &int_dist, &int_sse, sec, bs, bs, USE_8_TAPS);
+        EXPECT_EQ(int_mv.row, 0) << "hbd int bs=" << bs;
+        EXPECT_EQ(int_mv.col, 0) << "hbd int bs=" << bs;
+        EXPECT_EQ(int_dist, 0u) << "hbd int bs=" << bs;
+        EXPECT_EQ(int_sse, 0u) << "hbd int bs=" << bs;
+        EXPECT_EQ(int_err, 0u) << "hbd int bs=" << bs;
+        x.plane[0].src.buf = CONVERT_TO_BYTEPTR(src16);
+        x.plane[0].src.stride = kStride;
+      }
+    }
+  }
+#endif  // CONFIG_VP9_HIGHBITDEPTH
 }
 
 }  // namespace

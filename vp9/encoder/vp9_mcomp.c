@@ -283,42 +283,25 @@ static INLINE const uint8_t *pre(const uint8_t *buf, int stride, int r, int c) {
   bestmv->col *= 8
 
 static unsigned int setup_center_error(
-    const MACROBLOCKD *xd, const MV *bestmv, const MV *ref_mv,
-    int error_per_bit, const vp9_variance_fn_ptr_t *vfp,
-    const uint8_t *const src, const int src_stride, const uint8_t *const y,
-    int y_stride, const uint8_t *second_pred, int w, int h, int offset,
-    int *mvjcost, int *mvcost[2], uint32_t *sse1, uint32_t *distortion) {
+    const MV *bestmv, const MV *ref_mv, int error_per_bit,
+    const vp9_variance_fn_ptr_t *vfp, const uint8_t *const src,
+    const int src_stride, const uint8_t *const y, int y_stride,
+    const uint8_t *second_pred, int offset, int *mvjcost, int *mvcost[2],
+    uint32_t *sse1, uint32_t *distortion) {
 #if CONFIG_VP9_HIGHBITDEPTH
-  uint64_t besterr;
-  if (second_pred != NULL) {
-    if (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) {
-      DECLARE_ALIGNED(32, uint16_t, comp_pred16[64 * 64]);
-      vpx_highbd_comp_avg_pred(comp_pred16, CONVERT_TO_SHORTPTR(second_pred), w,
-                               h, CONVERT_TO_SHORTPTR(y + offset), y_stride);
-      besterr =
-          vfp->vf(CONVERT_TO_BYTEPTR(comp_pred16), w, src, src_stride, sse1);
-    } else {
-      DECLARE_ALIGNED(32, uint8_t, comp_pred[64 * 64]);
-      vpx_comp_avg_pred(comp_pred, second_pred, w, h, y + offset, y_stride);
-      besterr = vfp->vf(comp_pred, w, src, src_stride, sse1);
-    }
-  } else {
-    besterr = vfp->vf(y + offset, y_stride, src, src_stride, sse1);
-  }
+  uint64_t besterr = (second_pred != NULL)
+                         ? vfp->svaf(y + offset, y_stride, 0, 0, src,
+                                     src_stride, sse1, second_pred)
+                         : vfp->vf(y + offset, y_stride, src, src_stride, sse1);
   *distortion = (uint32_t)besterr;
   besterr += mv_err_cost(bestmv, ref_mv, mvjcost, mvcost, error_per_bit);
   if (besterr >= UINT_MAX) return UINT_MAX;
   return (uint32_t)besterr;
 #else
-  uint32_t besterr;
-  (void)xd;
-  if (second_pred != NULL) {
-    DECLARE_ALIGNED(32, uint8_t, comp_pred[64 * 64]);
-    vpx_comp_avg_pred(comp_pred, second_pred, w, h, y + offset, y_stride);
-    besterr = vfp->vf(comp_pred, w, src, src_stride, sse1);
-  } else {
-    besterr = vfp->vf(y + offset, y_stride, src, src_stride, sse1);
-  }
+  uint32_t besterr = (second_pred != NULL)
+                         ? vfp->svaf(y + offset, y_stride, 0, 0, src,
+                                     src_stride, sse1, second_pred)
+                         : vfp->vf(y + offset, y_stride, src, src_stride, sse1);
   *distortion = besterr;
   besterr += mv_err_cost(bestmv, ref_mv, mvjcost, mvcost, error_per_bit);
   return besterr;
@@ -359,9 +342,11 @@ uint32_t vp9_skip_sub_pixel_tree(
     uint32_t *distortion, uint32_t *sse1, const uint8_t *second_pred, int w,
     int h, int use_accurate_subpel_search) {
   SETUP_SUBPEL_SEARCH;
-  besterr = setup_center_error(xd, bestmv, ref_mv, error_per_bit, vfp, z,
-                               src_stride, y, y_stride, second_pred, w, h,
-                               offset, mvjcost, mvcost, sse1, distortion);
+  besterr = setup_center_error(bestmv, ref_mv, error_per_bit, vfp, z,
+                               src_stride, y, y_stride, second_pred, offset,
+                               mvjcost, mvcost, sse1, distortion);
+  (void)w;
+  (void)h;
   (void)halfiters;
   (void)quarteriters;
   (void)eighthiters;
@@ -392,9 +377,11 @@ uint32_t vp9_find_best_sub_pixel_tree_pruned_evenmore(
     uint32_t *distortion, uint32_t *sse1, const uint8_t *second_pred, int w,
     int h, int use_accurate_subpel_search) {
   SETUP_SUBPEL_SEARCH;
-  besterr = setup_center_error(xd, bestmv, ref_mv, error_per_bit, vfp, z,
-                               src_stride, y, y_stride, second_pred, w, h,
-                               offset, mvjcost, mvcost, sse1, distortion);
+  besterr = setup_center_error(bestmv, ref_mv, error_per_bit, vfp, z,
+                               src_stride, y, y_stride, second_pred, offset,
+                               mvjcost, mvcost, sse1, distortion);
+  (void)w;
+  (void)h;
   (void)halfiters;
   (void)quarteriters;
   (void)eighthiters;
@@ -459,10 +446,12 @@ uint32_t vp9_find_best_sub_pixel_tree_pruned_more(
     int h, int use_accurate_subpel_search) {
   SETUP_SUBPEL_SEARCH;
   (void)use_accurate_subpel_search;
+  (void)w;
+  (void)h;
 
-  besterr = setup_center_error(xd, bestmv, ref_mv, error_per_bit, vfp, z,
-                               src_stride, y, y_stride, second_pred, w, h,
-                               offset, mvjcost, mvcost, sse1, distortion);
+  besterr = setup_center_error(bestmv, ref_mv, error_per_bit, vfp, z,
+                               src_stride, y, y_stride, second_pred, offset,
+                               mvjcost, mvcost, sse1, distortion);
   if (cost_list && cost_list[0] != INT_MAX && cost_list[1] != INT_MAX &&
       cost_list[2] != INT_MAX && cost_list[3] != INT_MAX &&
       cost_list[4] != INT_MAX && is_cost_list_wellbehaved(cost_list)) {
@@ -521,10 +510,12 @@ uint32_t vp9_find_best_sub_pixel_tree_pruned(
     int h, int use_accurate_subpel_search) {
   SETUP_SUBPEL_SEARCH;
   (void)use_accurate_subpel_search;
+  (void)w;
+  (void)h;
 
-  besterr = setup_center_error(xd, bestmv, ref_mv, error_per_bit, vfp, z,
-                               src_stride, y, y_stride, second_pred, w, h,
-                               offset, mvjcost, mvcost, sse1, distortion);
+  besterr = setup_center_error(bestmv, ref_mv, error_per_bit, vfp, z,
+                               src_stride, y, y_stride, second_pred, offset,
+                               mvjcost, mvcost, sse1, distortion);
   if (cost_list && cost_list[0] != INT_MAX && cost_list[1] != INT_MAX &&
       cost_list[2] != INT_MAX && cost_list[3] != INT_MAX &&
       cost_list[4] != INT_MAX) {
@@ -612,29 +603,78 @@ static int accurate_sub_pel_search(
     const uint8_t *const src_address, const int src_stride,
     const uint8_t *const pre_address, int y_stride, const uint8_t *second_pred,
     int w, int h, uint32_t *sse) {
-#if CONFIG_VP9_HIGHBITDEPTH
-  uint64_t besterr;
-  assert(sf->x_step_q4 == 16 && sf->y_step_q4 == 16);
+  const int subpel_x = (this_mv->col & 7) << 1;
+  const int subpel_y = (this_mv->row & 7) << 1;
+  const int is_scaled = vp9_is_scaled(sf);
   assert(w != 0 && h != 0);
+#if CONFIG_VP9_HIGHBITDEPTH
   if (xd->cur_buf->flags & YV12_FLAG_HIGHBITDEPTH) {
-    DECLARE_ALIGNED(32, uint16_t, pred16[64 * 64]);
-    vp9_highbd_build_inter_predictor(CONVERT_TO_SHORTPTR(pre_address), y_stride,
-                                     pred16, w, this_mv, sf, w, h, 0, kernel,
-                                     MV_PRECISION_Q3, 0, 0, xd->bd);
-    if (second_pred != NULL) {
-      DECLARE_ALIGNED(32, uint16_t, comp_pred16[64 * 64]);
-      vpx_highbd_comp_avg_pred(comp_pred16, CONVERT_TO_SHORTPTR(second_pred), w,
-                               h, pred16, w);
-      besterr = vfp->vf(CONVERT_TO_BYTEPTR(comp_pred16), w, src_address,
-                        src_stride, sse);
+    uint64_t besterr;
+    if (!is_scaled && subpel_x == 0 && subpel_y == 0) {
+      const int mv_offset =
+          (this_mv->row >> 3) * y_stride + (this_mv->col >> 3);
+      const uint16_t *const pre16 =
+          CONVERT_TO_SHORTPTR(pre_address) + mv_offset;
+      const uint8_t *const pre_ptr = CONVERT_TO_BYTEPTR(pre16);
+      assert(sf->x_step_q4 == 16 && sf->y_step_q4 == 16);
+      besterr = (second_pred != NULL)
+                    ? vfp->svaf(pre_ptr, y_stride, 0, 0, src_address,
+                                src_stride, sse, second_pred)
+                    : vfp->vf(pre_ptr, y_stride, src_address, src_stride, sse);
     } else {
-      besterr =
-          vfp->vf(CONVERT_TO_BYTEPTR(pred16), w, src_address, src_stride, sse);
+      DECLARE_ALIGNED(32, uint16_t, pred16[64 * 64]);
+      if (!is_scaled) {
+        const int mv_offset =
+            (this_mv->row >> 3) * y_stride + (this_mv->col >> 3);
+        const uint16_t *const pre16 =
+            CONVERT_TO_SHORTPTR(pre_address) + mv_offset;
+        assert(sf->x_step_q4 == 16 && sf->y_step_q4 == 16);
+        highbd_inter_predictor(pre16, y_stride, pred16, w, subpel_x, subpel_y,
+                               sf, w, h, 0, kernel, 16, 16, xd->bd);
+      } else {
+        vp9_highbd_build_inter_predictor(
+            CONVERT_TO_SHORTPTR(pre_address), y_stride, pred16, w, this_mv, sf,
+            w, h, 0, kernel, MV_PRECISION_Q3, 0, 0, xd->bd);
+      }
+      if (second_pred != NULL) {
+        DECLARE_ALIGNED(32, uint16_t, comp_pred16[64 * 64]);
+        vpx_highbd_comp_avg_pred(comp_pred16, CONVERT_TO_SHORTPTR(second_pred),
+                                 w, h, pred16, w);
+        besterr = vfp->vf(CONVERT_TO_BYTEPTR(comp_pred16), w, src_address,
+                          src_stride, sse);
+      } else {
+        besterr = vfp->vf(CONVERT_TO_BYTEPTR(pred16), w, src_address,
+                          src_stride, sse);
+      }
     }
+    if (besterr >= UINT_MAX) return UINT_MAX;
+    return (int)besterr;
+  }
+#else
+  (void)xd;
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+  if (!is_scaled && subpel_x == 0 && subpel_y == 0) {
+    const int mv_offset = (this_mv->row >> 3) * y_stride + (this_mv->col >> 3);
+    const uint8_t *const pre = pre_address + mv_offset;
+    assert(sf->x_step_q4 == 16 && sf->y_step_q4 == 16);
+    return (int)((second_pred != NULL)
+                     ? vfp->svaf(pre, y_stride, 0, 0, src_address, src_stride,
+                                 sse, second_pred)
+                     : vfp->vf(pre, y_stride, src_address, src_stride, sse));
   } else {
     DECLARE_ALIGNED(16, uint8_t, pred[64 * 64]);
-    vp9_build_inter_predictor(pre_address, y_stride, pred, w, this_mv, sf, w, h,
-                              0, kernel, MV_PRECISION_Q3, 0, 0);
+    uint32_t besterr;
+    if (!is_scaled) {
+      const int mv_offset =
+          (this_mv->row >> 3) * y_stride + (this_mv->col >> 3);
+      const uint8_t *const pre = pre_address + mv_offset;
+      assert(sf->x_step_q4 == 16 && sf->y_step_q4 == 16);
+      inter_predictor(pre, y_stride, pred, w, subpel_x, subpel_y, sf, w, h, 0,
+                      kernel, 16, 16);
+    } else {
+      vp9_build_inter_predictor(pre_address, y_stride, pred, w, this_mv, sf, w,
+                                h, 0, kernel, MV_PRECISION_Q3, 0, 0);
+    }
     if (second_pred != NULL) {
       DECLARE_ALIGNED(32, uint8_t, comp_pred[64 * 64]);
       vpx_comp_avg_pred(comp_pred, second_pred, w, h, pred, w);
@@ -642,27 +682,8 @@ static int accurate_sub_pel_search(
     } else {
       besterr = vfp->vf(pred, w, src_address, src_stride, sse);
     }
+    return (int)besterr;
   }
-  if (besterr >= UINT_MAX) return UINT_MAX;
-  return (int)besterr;
-#else
-  int besterr;
-  DECLARE_ALIGNED(16, uint8_t, pred[64 * 64]);
-  assert(sf->x_step_q4 == 16 && sf->y_step_q4 == 16);
-  assert(w != 0 && h != 0);
-  (void)xd;
-
-  vp9_build_inter_predictor(pre_address, y_stride, pred, w, this_mv, sf, w, h,
-                            0, kernel, MV_PRECISION_Q3, 0, 0);
-  if (second_pred != NULL) {
-    DECLARE_ALIGNED(32, uint8_t, comp_pred[64 * 64]);
-    vpx_comp_avg_pred(comp_pred, second_pred, w, h, pred, w);
-    besterr = vfp->vf(comp_pred, w, src_address, src_stride, sse);
-  } else {
-    besterr = vfp->vf(pred, w, src_address, src_stride, sse);
-  }
-  return besterr;
-#endif  // CONFIG_VP9_HIGHBITDEPTH
 }
 
 // TODO(yunqing): this part can be further refactored.
@@ -775,9 +796,9 @@ uint32_t vp9_find_best_sub_pixel_tree(
   bestmv->row *= 8;
   bestmv->col *= 8;
 
-  besterr = setup_center_error(xd, bestmv, ref_mv, error_per_bit, vfp, z,
-                               src_stride, y, y_stride, second_pred, w, h,
-                               offset, mvjcost, mvcost, sse1, distortion);
+  besterr = setup_center_error(bestmv, ref_mv, error_per_bit, vfp, z,
+                               src_stride, y, y_stride, second_pred, offset,
+                               mvjcost, mvcost, sse1, distortion);
 
   (void)cost_list;  // to silence compiler warning
 
