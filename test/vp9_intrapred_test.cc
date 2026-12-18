@@ -272,7 +272,11 @@ INSTANTIATE_TEST_SUITE_P(
 #if HAVE_AVX2
 INSTANTIATE_TEST_SUITE_P(
     AVX2, VP9IntraPredTest,
-    ::testing::Values(IntraPredParam(&vpx_tm_predictor_16x16_avx2,
+    ::testing::Values(IntraPredParam(&vpx_d117_predictor_32x32_avx2,
+                                     &vpx_d117_predictor_32x32_c, 32, 8),
+                      IntraPredParam(&vpx_d135_predictor_32x32_avx2,
+                                     &vpx_d135_predictor_32x32_c, 32, 8),
+                      IntraPredParam(&vpx_tm_predictor_16x16_avx2,
                                      &vpx_tm_predictor_16x16_c, 16, 8),
                       IntraPredParam(&vpx_tm_predictor_32x32_avx2,
                                      &vpx_tm_predictor_32x32_c, 32, 8)));
@@ -332,7 +336,11 @@ INSTANTIATE_TEST_SUITE_P(
 #if HAVE_AVX2
 INSTANTIATE_TEST_SUITE_P(
     AVX2_Tight, VP9IntraPredTightTest,
-    ::testing::Values(IntraPredParam(&vpx_tm_predictor_16x16_avx2,
+    ::testing::Values(IntraPredParam(&vpx_d117_predictor_32x32_avx2,
+                                     &vpx_d117_predictor_32x32_c, 32, 8),
+                      IntraPredParam(&vpx_d135_predictor_32x32_avx2,
+                                     &vpx_d135_predictor_32x32_c, 32, 8),
+                      IntraPredParam(&vpx_tm_predictor_16x16_avx2,
                                      &vpx_tm_predictor_16x16_c, 16, 8),
                       IntraPredParam(&vpx_tm_predictor_32x32_avx2,
                                      &vpx_tm_predictor_32x32_c, 32, 8)));

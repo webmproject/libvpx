@@ -276,8 +276,9 @@ INTRA_PRED_TEST(AVX2, TestIntraPred16, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, vpx_tm_predictor_16x16_avx2)
 INTRA_PRED_TEST(AVX2, TestIntraPred32, nullptr, nullptr, nullptr, nullptr,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, vpx_tm_predictor_32x32_avx2)
+                nullptr, nullptr, nullptr, vpx_d135_predictor_32x32_avx2,
+                vpx_d117_predictor_32x32_avx2, nullptr, nullptr, nullptr,
+                vpx_tm_predictor_32x32_avx2)
 #endif  // HAVE_AVX2
 
 #if HAVE_DSPR2
