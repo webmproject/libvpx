@@ -81,6 +81,9 @@ static int y4m_parse_tags(y4m_input *_y4m, char *_tags) {
         if (sscanf(p + 1, "%d:%d", &_y4m->fps_n, &_y4m->fps_d) != 2) {
           return -1;
         }
+        // vpxenc uses the reciprocal of fps as cfg.g_timebase, so fps cannot
+        // be zero.
+        if (_y4m->fps_n <= 0 || _y4m->fps_d <= 0) return -1;
         break;
       }
       case 'I': {
@@ -89,6 +92,11 @@ static int y4m_parse_tags(y4m_input *_y4m, char *_tags) {
       }
       case 'A': {
         if (sscanf(p + 1, "%d:%d", &_y4m->par_n, &_y4m->par_d) != 2) {
+          return -1;
+        }
+        // A0:0 means unknown pixel aspect ratio and is allowed.
+        if ((_y4m->par_n <= 0 || _y4m->par_d <= 0) &&
+            (_y4m->par_n != 0 || _y4m->par_d != 0)) {
           return -1;
         }
         break;
