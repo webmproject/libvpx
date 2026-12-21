@@ -243,8 +243,10 @@ struct TestBlock {
 class EncodeMbOptTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    mb_ = static_cast<MACROBLOCK *>(vpx_calloc(1, sizeof(*mb_)));
+    mb_ = static_cast<MACROBLOCK *>(
+        vpx_memalign(alignof(MACROBLOCK), sizeof(*mb_)));
     ASSERT_NE(mb_, nullptr);
+    memset(mb_, 0, sizeof(*mb_));
     memset(&mi_, 0, sizeof(mi_));
     memset(&buf_, 0, sizeof(buf_));
     mi_ptr_ = &mi_;
