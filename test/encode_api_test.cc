@@ -7685,6 +7685,82 @@ TEST(EncodeAPI, Vp9SvcBaseMvCostRange) {
   }
 #endif  // CONFIG_VP9_DECODER && (!CONFIG_SIZE_LIMIT || ...)
 }
+
+// Regression test for signed integer overflow in
+// vp9_calc_iframe_target_size_one_pass_cbr() when kf_boost *
+// rc->frames_since_key overflows int at high implied framerates.
+// Bug: 599149412.
+TEST(EncodeAPI, Vp9OnePassCbrKfBoostOverflow) {
+  auto encode_second_kf_size = [](int kf_dist) -> size_t {
+    vpx_codec_iface_t *const iface = vpx_codec_vp9_cx();
+    vpx_codec_enc_cfg_t cfg = {};
+    EXPECT_EQ(vpx_codec_enc_config_default(iface, &cfg, 0), VPX_CODEC_OK);
+    cfg.g_w = 64;
+    cfg.g_h = 64;
+    // 1,000,000 fps implied framerate (10 ticks per frame): kf_boost = 1999984,
+    // so kf_boost * frames_since_key overflows int starting at kf_dist = 1074.
+    cfg.g_timebase.num = 1;
+    cfg.g_timebase.den = 1000000;
+    cfg.g_lag_in_frames = 0;
+    cfg.rc_end_usage = VPX_CBR;
+    // With 64x64 @ 1M fps, avg_frame_bandwidth > 0 so a valid kf_boost produces
+    // a much larger key frame than an overflowed negative kf_boost.
+    cfg.rc_target_bitrate = 2000;
+    cfg.kf_min_dist = kf_dist;
+    cfg.kf_max_dist = kf_dist;
+
+    vpx_codec_ctx_t enc = {};
+    EXPECT_EQ(vpx_codec_enc_init(&enc, iface, &cfg, 0), VPX_CODEC_OK);
+    std::unique_ptr<vpx_codec_ctx_t, decltype(&vpx_codec_destroy)> enc_guard(
+        &enc, vpx_codec_destroy);
+    EXPECT_EQ(vpx_codec_control(&enc, VP8E_SET_CPUUSED, 7), VPX_CODEC_OK);
+
+    std::unique_ptr<vpx_image_t, decltype(&vpx_img_free)> img(
+        vpx_img_alloc(nullptr, VPX_IMG_FMT_I420, cfg.g_w, cfg.g_h, 1),
+        vpx_img_free);
+    EXPECT_NE(img, nullptr);
+    if (!img) return 0;
+
+    size_t second_kf_sz = 0;
+    for (int i = 0; i <= kf_dist; ++i) {
+      // Use identical texture on the second key frame regardless of kf_dist so
+      // key frame sizes are directly comparable.
+      const int pattern = (i == kf_dist) ? 0 : i;
+      for (int y = 0; y < static_cast<int>(cfg.g_h); ++y) {
+        uint8_t *const row =
+            img->planes[0] + static_cast<size_t>(y) * img->stride[0];
+        for (int x = 0; x < static_cast<int>(cfg.g_w); ++x) {
+          row[x] = static_cast<uint8_t>((pattern * 7 + y * 3 + x * 5) & 255);
+        }
+      }
+      for (int y = 0; y < static_cast<int>(cfg.g_h / 2); ++y) {
+        memset(img->planes[1] + static_cast<size_t>(y) * img->stride[1], 128,
+               cfg.g_w / 2);
+        memset(img->planes[2] + static_cast<size_t>(y) * img->stride[2], 128,
+               cfg.g_w / 2);
+      }
+      EXPECT_EQ(vpx_codec_encode(&enc, img.get(), i, 1, 0, VPX_DL_REALTIME),
+                VPX_CODEC_OK);
+      vpx_codec_iter_t iter = nullptr;
+      const vpx_codec_cx_pkt_t *pkt;
+      while ((pkt = vpx_codec_get_cx_data(&enc, &iter)) != nullptr) {
+        if (pkt->kind == VPX_CODEC_CX_FRAME_PKT &&
+            (pkt->data.frame.flags & VPX_FRAME_IS_KEY) && i == kf_dist) {
+          second_kf_sz = pkt->data.frame.sz;
+        }
+      }
+    }
+    return second_kf_sz;
+  };
+
+  // kf_dist = 1073 stays below INT_MAX (1999984 * 1073 = 2145982832);
+  // kf_dist = 1074 overflows int if computed in 32-bit signed arithmetic.
+  const size_t kf_sz_1073 = encode_second_kf_size(1073);
+  const size_t kf_sz_1074 = encode_second_kf_size(1074);
+  ASSERT_GT(kf_sz_1073, 0u);
+  ASSERT_GT(kf_sz_1074, 0u);
+  EXPECT_GE(kf_sz_1074, kf_sz_1073);
+}
 #endif  // CONFIG_VP9_ENCODER
 
 }  // namespace

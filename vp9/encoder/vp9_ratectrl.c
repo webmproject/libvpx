@@ -2222,12 +2222,15 @@ int vp9_calc_iframe_target_size_one_pass_cbr(const VP9_COMP *cpi) {
       const LAYER_CONTEXT *lc = &svc->layer_context[layer];
       framerate = lc->framerate;
     }
-    kf_boost = VPXMAX(kf_boost, (int)round(2 * framerate - 16));
+    const int framerate_boost =
+        saturate_cast_double_to_int(round(2 * framerate - 16));
+    kf_boost = VPXMAX(kf_boost, framerate_boost);
     if (rc->frames_since_key < framerate / 2) {
-      kf_boost = (int)round(kf_boost * rc->frames_since_key / (framerate / 2));
+      kf_boost =
+          (int)round((double)kf_boost * rc->frames_since_key / (framerate / 2));
     }
 
-    target = ((int64_t)(16 + kf_boost) * rc->avg_frame_bandwidth) >> 4;
+    target = ((16 + (int64_t)kf_boost) * rc->avg_frame_bandwidth) >> 4;
   }
   target = VPXMIN(INT_MAX, target);
   return vp9_rc_clamp_iframe_target_size(cpi, (int)target);
