@@ -156,24 +156,28 @@ class SADTestBase : public ::testing::TestWithParam<ParamType> {
   // difference between two pixels in the same relative location; accumulate.
   uint32_t ReferenceSAD(int ref_offset) const {
     uint32_t sad = 0;
-    const uint8_t *const reference8 = GetReferenceFromOffset(ref_offset);
-    const uint8_t *const source8 = source_data_;
 #if CONFIG_VP9_HIGHBITDEPTH
-    const uint16_t *const reference16 =
-        CONVERT_TO_SHORTPTR(GetReferenceFromOffset(ref_offset));
-    const uint16_t *const source16 = CONVERT_TO_SHORTPTR(source_data_);
-#endif  // CONFIG_VP9_HIGHBITDEPTH
-    for (int h = 0; h < params_.height; ++h) {
-      for (int w = 0; w < params_.width; ++w) {
-        if (!use_high_bit_depth_) {
-          sad += abs(source8[h * source_stride_ + w] -
-                     reference8[h * reference_stride_ + w]);
-#if CONFIG_VP9_HIGHBITDEPTH
-        } else {
+    if (use_high_bit_depth_) {
+      // Only convert tagged pointers in high-bitdepth mode; in 8-bit mode the
+      // raw pointer is untagged and can overflow 32-bit uintptr_t on << 1.
+      const uint16_t *const reference16 =
+          CONVERT_TO_SHORTPTR(GetReferenceFromOffset(ref_offset));
+      const uint16_t *const source16 = CONVERT_TO_SHORTPTR(source_data_);
+      for (int h = 0; h < params_.height; ++h) {
+        for (int w = 0; w < params_.width; ++w) {
           sad += abs(source16[h * source_stride_ + w] -
                      reference16[h * reference_stride_ + w]);
-#endif  // CONFIG_VP9_HIGHBITDEPTH
         }
+      }
+      return sad;
+    }
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+    const uint8_t *const reference8 = GetReferenceFromOffset(ref_offset);
+    const uint8_t *const source8 = source_data_;
+    for (int h = 0; h < params_.height; ++h) {
+      for (int w = 0; w < params_.width; ++w) {
+        sad += abs(source8[h * source_stride_ + w] -
+                   reference8[h * reference_stride_ + w]);
       }
     }
     return sad;
@@ -184,24 +188,26 @@ class SADTestBase : public ::testing::TestWithParam<ParamType> {
   // other row; accumulate and double the result at the end.
   uint32_t ReferenceSADSkip(int ref_offset) const {
     uint32_t sad = 0;
-    const uint8_t *const reference8 = GetReferenceFromOffset(ref_offset);
-    const uint8_t *const source8 = source_data_;
 #if CONFIG_VP9_HIGHBITDEPTH
-    const uint16_t *const reference16 =
-        CONVERT_TO_SHORTPTR(GetReferenceFromOffset(ref_offset));
-    const uint16_t *const source16 = CONVERT_TO_SHORTPTR(source_data_);
-#endif  // CONFIG_VP9_HIGHBITDEPTH
-    for (int h = 0; h < params_.height; h += 2) {
-      for (int w = 0; w < params_.width; ++w) {
-        if (!use_high_bit_depth_) {
-          sad += abs(source8[h * source_stride_ + w] -
-                     reference8[h * reference_stride_ + w]);
-#if CONFIG_VP9_HIGHBITDEPTH
-        } else {
+    if (use_high_bit_depth_) {
+      const uint16_t *const reference16 =
+          CONVERT_TO_SHORTPTR(GetReferenceFromOffset(ref_offset));
+      const uint16_t *const source16 = CONVERT_TO_SHORTPTR(source_data_);
+      for (int h = 0; h < params_.height; h += 2) {
+        for (int w = 0; w < params_.width; ++w) {
           sad += abs(source16[h * source_stride_ + w] -
                      reference16[h * reference_stride_ + w]);
-#endif  // CONFIG_VP9_HIGHBITDEPTH
         }
+      }
+      return sad * 2;
+    }
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+    const uint8_t *const reference8 = GetReferenceFromOffset(ref_offset);
+    const uint8_t *const source8 = source_data_;
+    for (int h = 0; h < params_.height; h += 2) {
+      for (int w = 0; w < params_.width; ++w) {
+        sad += abs(source8[h * source_stride_ + w] -
+                   reference8[h * reference_stride_ + w]);
       }
     }
     return sad * 2;
@@ -212,67 +218,73 @@ class SADTestBase : public ::testing::TestWithParam<ParamType> {
   // corresponding and predicted pixels; accumulate.
   unsigned int ReferenceSADavg(int block_idx) const {
     unsigned int sad = 0;
-    const uint8_t *const reference8 = GetReference(block_idx);
-    const uint8_t *const source8 = source_data_;
-    const uint8_t *const second_pred8 = second_pred_;
 #if CONFIG_VP9_HIGHBITDEPTH
-    const uint16_t *const reference16 =
-        CONVERT_TO_SHORTPTR(GetReference(block_idx));
-    const uint16_t *const source16 = CONVERT_TO_SHORTPTR(source_data_);
-    const uint16_t *const second_pred16 = CONVERT_TO_SHORTPTR(second_pred_);
-#endif  // CONFIG_VP9_HIGHBITDEPTH
-    for (int h = 0; h < params_.height; ++h) {
-      for (int w = 0; w < params_.width; ++w) {
-        if (!use_high_bit_depth_) {
-          const int tmp = second_pred8[h * params_.width + w] +
-                          reference8[h * reference_stride_ + w];
-          const uint8_t comp_pred = ROUND_POWER_OF_TWO(tmp, 1);
-          sad += abs(source8[h * source_stride_ + w] - comp_pred);
-#if CONFIG_VP9_HIGHBITDEPTH
-        } else {
+    if (use_high_bit_depth_) {
+      const uint16_t *const reference16 =
+          CONVERT_TO_SHORTPTR(GetReference(block_idx));
+      const uint16_t *const source16 = CONVERT_TO_SHORTPTR(source_data_);
+      const uint16_t *const second_pred16 = CONVERT_TO_SHORTPTR(second_pred_);
+      for (int h = 0; h < params_.height; ++h) {
+        for (int w = 0; w < params_.width; ++w) {
           const int tmp = second_pred16[h * params_.width + w] +
                           reference16[h * reference_stride_ + w];
           const uint16_t comp_pred = ROUND_POWER_OF_TWO(tmp, 1);
           sad += abs(source16[h * source_stride_ + w] - comp_pred);
-#endif  // CONFIG_VP9_HIGHBITDEPTH
         }
+      }
+      return sad;
+    }
+#endif  // CONFIG_VP9_HIGHBITDEPTH
+    const uint8_t *const reference8 = GetReference(block_idx);
+    const uint8_t *const source8 = source_data_;
+    const uint8_t *const second_pred8 = second_pred_;
+    for (int h = 0; h < params_.height; ++h) {
+      for (int w = 0; w < params_.width; ++w) {
+        const int tmp = second_pred8[h * params_.width + w] +
+                        reference8[h * reference_stride_ + w];
+        const uint8_t comp_pred = ROUND_POWER_OF_TWO(tmp, 1);
+        sad += abs(source8[h * source_stride_ + w] - comp_pred);
       }
     }
     return sad;
   }
 
   void FillConstant(uint8_t *data, int stride, uint16_t fill_constant) const {
-    uint8_t *data8 = data;
 #if CONFIG_VP9_HIGHBITDEPTH
-    uint16_t *data16 = CONVERT_TO_SHORTPTR(data);
+    if (use_high_bit_depth_) {
+      uint16_t *data16 = CONVERT_TO_SHORTPTR(data);
+      for (int h = 0; h < params_.height; ++h) {
+        for (int w = 0; w < params_.width; ++w) {
+          data16[h * stride + w] = fill_constant;
+        }
+      }
+      return;
+    }
 #endif  // CONFIG_VP9_HIGHBITDEPTH
+    uint8_t *data8 = data;
     for (int h = 0; h < params_.height; ++h) {
       for (int w = 0; w < params_.width; ++w) {
-        if (!use_high_bit_depth_) {
-          data8[h * stride + w] = static_cast<uint8_t>(fill_constant);
-#if CONFIG_VP9_HIGHBITDEPTH
-        } else {
-          data16[h * stride + w] = fill_constant;
-#endif  // CONFIG_VP9_HIGHBITDEPTH
-        }
+        data8[h * stride + w] = static_cast<uint8_t>(fill_constant);
       }
     }
   }
 
   void FillRandomWH(uint8_t *data, int stride, int w, int h) {
-    uint8_t *data8 = data;
 #if CONFIG_VP9_HIGHBITDEPTH
-    uint16_t *data16 = CONVERT_TO_SHORTPTR(data);
+    if (use_high_bit_depth_) {
+      uint16_t *data16 = CONVERT_TO_SHORTPTR(data);
+      for (int r = 0; r < h; ++r) {
+        for (int c = 0; c < w; ++c) {
+          data16[r * stride + c] = rnd_.Rand16() & mask_;
+        }
+      }
+      return;
+    }
 #endif  // CONFIG_VP9_HIGHBITDEPTH
+    uint8_t *data8 = data;
     for (int r = 0; r < h; ++r) {
       for (int c = 0; c < w; ++c) {
-        if (!use_high_bit_depth_) {
-          data8[r * stride + c] = rnd_.Rand8();
-#if CONFIG_VP9_HIGHBITDEPTH
-        } else {
-          data16[r * stride + c] = rnd_.Rand16() & mask_;
-#endif  // CONFIG_VP9_HIGHBITDEPTH
-        }
+        data8[r * stride + c] = rnd_.Rand8();
       }
     }
   }
